@@ -350,7 +350,16 @@ type delegationPayload struct {
 // VerifyRequest extracts RequestInput from r and calls Verify.
 // On failure the returned error is a *poppy.Error (extractable via errors.AsType[*poppy.Error]).
 func (v *Verifier) VerifyRequest(r *http.Request) (*Result, error) {
-	return v.Verify(r.Context(), poppy.RequestInputFromHTTP(r, v.PublicBaseURL))
+	return v.Verify(r.Context(), poppy.RequestInputFromHTTP(r, v.publicBaseURL()))
+}
+
+// publicBaseURL returns v.PublicBaseURL, or "" for a nil v, whose Verify refuses
+// every request.
+func (v *Verifier) publicBaseURL() string {
+	if v == nil {
+		return ""
+	}
+	return v.PublicBaseURL
 }
 
 // Verify validates a framework-neutral HTTP RequestInput against Poppy 1.0 §3.4 and §5.2–§5.3.
@@ -700,7 +709,7 @@ func (v *Verifier) Middleware(opts ...MiddlewareOption) func(http.Handler) http.
 				next.ServeHTTP(w, r)
 				return
 			}
-			in := poppy.RequestInputFromHTTP(r, v.PublicBaseURL)
+			in := poppy.RequestInputFromHTTP(r, v.publicBaseURL())
 			res, err := v.Verify(r.Context(), in)
 			if err != nil {
 				pe, ok := errors.AsType[*poppy.Error](err)

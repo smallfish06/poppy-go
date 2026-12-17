@@ -190,3 +190,60 @@ func TestMiddlewareResultReuseIsScopedToTheVerifiedRequest(t *testing.T) {
 		t.Fatalf("replayed request: status %d, want 400", code)
 	}
 }
+
+// A nil *Verifier refuses every request with invalid_session, as Verify does,
+// whether it is called directly, through VerifyRequest or Middleware, or by a
+// handler whose Verifier is left nil, instead of panicking.
+func TestNilVerifierRefusesRequests(t *testing.T) {
+	var v *session.Verifier
+	request := func(method, path string) *http.Request {
+		req := httptest.NewRequest(method, "https://api.company.example"+path, strings.NewReader("{}"))
+		req.Header.Set(poppy.HeaderSession, "a.b.c")
+		req.Header.Set(poppy.HeaderVersion, poppy.ProtocolVersion)
+		return req
+	}
+	invalidSession := func(name string, err error) {
+		t.Helper()
+		if pe, ok := errors.AsType[*poppy.Error](err); !ok || pe.Code != poppy.CodeInvalidSession {
+			t.Errorf("%s on a nil Verifier: error = %v; want invalid_session", name, err)
+		}
+	}
+	_, err := v.Verify(t.Context(), poppy.RequestInput{})
+	invalidSession("Verify", err)
+	_, err = v.VerifyRequest(request(http.MethodGet, "/v1/items"))
+	invalidSession("VerifyRequest", err)
+
+	reached := false
+	mw := v.Middleware()(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+	provider, err := tasks.StaticProvider(&tasks.Response{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		handler http.Handler
+		method  string
+	}{
+		{"Middleware", mw, http.MethodGet},
+		{"conversations.Handler", &conversations.Handler{}, http.MethodPost},
+		{"tasks.Handler", tasks.Handler(nil, provider), http.MethodGet},
+		{"tasks.FeedbackHandler", tasks.FeedbackHandler(nil, nil), http.MethodPost},
+		{"webjoin.Handler.ServeAuthorize", http.HandlerFunc((&webjoin.Handler{}).ServeAuthorize), http.MethodPost},
+	} {
+		rec := httptest.NewRecorder()
+		func() {
+			defer func() {
+				if p := recover(); p != nil {
+					t.Errorf("%s with a nil Verifier panicked: %v", tc.name, p)
+				}
+			}()
+			tc.handler.ServeHTTP(rec, request(tc.method, "/poppy"))
+		}()
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), poppy.CodeInvalidSession) {
+			t.Errorf("%s with a nil Verifier: status %d, body %q; want 400 invalid_session", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+	if reached {
+		t.Error("Middleware of a nil Verifier passed a request on")
+	}
+}
