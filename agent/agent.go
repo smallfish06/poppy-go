@@ -391,13 +391,13 @@ func New(cfg Config) (*Agent, error) {
 	if redirects == nil {
 		redirects = []string{}
 	}
-	meta := identity.ClientMetadata{
+	meta := identity.ClientMetadata{ //nolint:gosec // TokenEndpointAuthMethod is an OAuth method name, not a credential
 		ClientID:                cfg.ClientID,
 		ClientName:              cfg.ClientName,
 		LogoURI:                 cfg.LogoURI,
 		JWKSURI:                 cfg.JWKSURI,
 		RedirectURIs:            redirects,
-		TokenEndpointAuthMethod: "private_key_jwt", //nolint:gosec // OAuth auth method identifier, not a credential
+		TokenEndpointAuthMethod: "private_key_jwt",
 	}
 	if err := meta.Validate(cfg.ClientID); err != nil {
 		return nil, fmt.Errorf("invalid agent config: %w", err)
