@@ -150,8 +150,14 @@ func (d *DiscoveryClient) Discover(ctx context.Context, domainOrURL string) (*Di
 	if err := doc.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid poppy.json: %w", err)
 	}
-	if !strings.EqualFold(doc.Organization.Domain, finalURL.Host) {
-		return nil, fmt.Errorf("organization.domain %q does not match serving host %q", doc.Organization.Domain, finalURL.Host)
+	// §3.1: organization.domain is the host that served the document after redirects,
+	// with its port only when that isn't 443.
+	servingHost := finalURL.Host
+	if finalURL.Port() == "443" {
+		servingHost = strings.TrimSuffix(servingHost, ":443")
+	}
+	if !strings.EqualFold(doc.Organization.Domain, servingHost) {
+		return nil, fmt.Errorf("organization.domain %q does not match serving host %q", doc.Organization.Domain, servingHost)
 	}
 
 	domainResource := "https://" + strings.ToLower(doc.Organization.Domain)

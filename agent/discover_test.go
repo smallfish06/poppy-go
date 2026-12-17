@@ -425,6 +425,23 @@ func TestDiscover(t *testing.T) {
 			want:   &port8443,
 		},
 		{
+			// §3.1: organization.domain carries the port only when it isn't 443.
+			name:   "explicit default port in the input",
+			input:  "https://example.com:443",
+			routes: issuerlessSite(),
+			want:   &wantCompany{finalURL: "https://example.com:443" + poppyPath, domain: "example.com", audience: origin},
+		},
+		{
+			name: "redirect to an explicit default port",
+			routes: map[string]http.Handler{
+				"example.com" + poppyPath:     redirectTo("https://www.example.com:443" + poppyPath),
+				"www.example.com" + poppyPath: jsonBody(http.StatusOK, poppyDoc("www.example.com")),
+			},
+			want: &wantCompany{
+				finalURL: "https://www.example.com:443" + poppyPath, domain: "www.example.com", audience: "https://www.example.com",
+			},
+		},
+		{
 			name: "redirect to another host that speaks for itself",
 			routes: map[string]http.Handler{
 				"example.com" + poppyPath:     redirectTo("https://www.example.com" + poppyPath),
@@ -490,6 +507,14 @@ func TestDiscover(t *testing.T) {
 				"example.com" + poppyPath: jsonBody(http.StatusOK, poppyDoc("example.com:443")),
 			},
 			wantErr: "does not match serving host",
+		},
+		{
+			name:  "organization.domain must not name the default port, even when the URL does",
+			input: "https://example.com:443",
+			routes: map[string]http.Handler{
+				"example.com" + poppyPath: jsonBody(http.StatusOK, poppyDoc("example.com:443")),
+			},
+			wantErr: `organization.domain "example.com:443" does not match serving host "example.com"`,
 		},
 		{
 			name:    "poppy.json missing",
