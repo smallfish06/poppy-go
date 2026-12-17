@@ -155,6 +155,8 @@ func WithCacheTTL(ttl time.Duration) FetcherOption {
 
 // WithAllowPrivateIPs allows connecting to loopback, private, and link-local IP addresses.
 // Intended ONLY for local integration tests (Poppy §3 forbids private destinations in production).
+// The fetcher ignores HTTP_PROXY / HTTPS_PROXY either way (see NewSafeTransport); supply
+// your own transport with WithHTTPClient to go through a proxy.
 func WithAllowPrivateIPs(allow bool) FetcherOption {
 	return func(f *HTTPFetcher) {
 		f.allowPrivateIPs = allow
@@ -232,9 +234,10 @@ func NewHTTPFetcher(opts ...FetcherOption) *HTTPFetcher {
 // resolved IP address is globally routable (see IsPublicIP; per Poppy §3) unless
 // allowPrivateIPs is true.
 //
-// The transport never uses HTTP_PROXY / HTTPS_PROXY: through a proxy, DialContext
-// would only see the proxy's address, and the proxy would then reach the
-// agent-supplied destination without any IP check.
+// The transport never uses HTTP_PROXY / HTTPS_PROXY, whatever allowPrivateIPs is:
+// through a proxy, DialContext would only see the proxy's address, and the proxy
+// would then reach the agent-supplied destination without any IP check. Callers
+// that must go through a proxy supply their own transport and own that check.
 func NewSafeTransport(allowPrivateIPs bool) *http.Transport {
 	dialer := &net.Dialer{
 		Timeout:   5 * time.Second,
@@ -297,11 +300,17 @@ var nonPublicIPv4Prefixes = []netip.Prefix{
 }
 
 // ipv6GlobalUnicast is the only IPv6 range that holds publicly routable unicast
-// addresses (RFC 4291). Everything outside it is refused, including NAT64
-// 64:ff9b::/96 and 64:ff9b:1::/48 (which translate to arbitrary IPv4 destinations,
-// e.g. 169.254.169.254), IPv4-compatible ::/96, discard-only 100::/64, SRv6
-// 5f00::/16, ULA fc00::/7, link-local fe80::/10, and multicast ff00::/8.
+// addresses (RFC 4291). Everything outside it is refused except the NAT64
+// well-known prefix (see nat64WellKnown), including local-use NAT64 64:ff9b:1::/48,
+// IPv4-compatible ::/96, discard-only 100::/64, SRv6 5f00::/16, ULA fc00::/7,
+// link-local fe80::/10, and multicast ff00::/8.
 var ipv6GlobalUnicast = netip.MustParsePrefix("2000::/3")
+
+// nat64WellKnown is the NAT64 well-known prefix (RFC 6052). On IPv6-only networks
+// with DNS64, every IPv4-only host resolves into it, so it is accepted when the
+// IPv4 address in its last 32 bits is public, and refused otherwise (e.g.
+// 64:ff9b::a9fe:a9fe translates to 169.254.169.254).
+var nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
 
 // nonPublicIPv6Prefixes lists special-purpose ranges inside 2000::/3.
 var nonPublicIPv6Prefixes = []netip.Prefix{
@@ -313,9 +322,10 @@ var nonPublicIPv6Prefixes = []netip.Prefix{
 
 // IsPublicIP reports whether ip is a publicly routable unicast address. It refuses
 // loopback, private (RFC 1918, ULA), CGNAT, link-local, multicast, unspecified,
-// documentation, benchmarking and reserved ranges, and IPv6 transition ranges that
-// embed an IPv4 destination (NAT64, 6to4, Teredo). IPv4-mapped IPv6 addresses are
-// checked as the IPv4 address they map to. Addresses with a zone are refused.
+// documentation, benchmarking and reserved ranges, and the IPv6 transition ranges
+// 6to4, Teredo and local-use NAT64. IPv4-mapped IPv6 addresses and addresses in the
+// NAT64 well-known prefix 64:ff9b::/96 are checked as the IPv4 address they embed.
+// Addresses with a zone are refused.
 func IsPublicIP(ip netip.Addr) bool {
 	if !ip.IsValid() || ip.Zone() != "" {
 		return false
@@ -332,6 +342,10 @@ func IsPublicIP(ip netip.Addr) bool {
 			}
 		}
 		return true
+	}
+	if nat64WellKnown.Contains(ip) {
+		b := ip.As16()
+		return IsPublicIP(netip.AddrFrom4([4]byte(b[12:])))
 	}
 	if !ipv6GlobalUnicast.Contains(ip) {
 		return false

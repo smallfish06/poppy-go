@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -340,7 +341,26 @@ func (f *flushSignal) Flush() {
 	f.once.Do(func() { close(f.flushed) })
 }
 
-// Events that arrive while a stream is open are drained past one page as well.
+// gatedFlush parks the stream's first Flush (its headers) until release is closed, so
+// a test can change the conversation after the stream's first read and before it
+// drains its first notification.
+type gatedFlush struct {
+	*httptest.ResponseRecorder
+	once    sync.Once
+	parked  chan struct{}
+	release chan struct{}
+}
+
+func (g *gatedFlush) Flush() {
+	g.once.Do(func() {
+		close(g.parked)
+		<-g.release
+	})
+	g.ResponseRecorder.Flush()
+}
+
+// Events that arrive while a stream is open are drained past one page as well: the
+// burst lands while the stream is parked, so it must page through one notification.
 func TestSSELiveBurstBeyondOnePage(t *testing.T) {
 	ag, v := newRegressionAgent(t)
 	st := conversations.NewMemoryStore()
@@ -356,14 +376,14 @@ func TestSSELiveBurstBeyondOnePage(t *testing.T) {
 	defer cancel()
 	req := signed(t, sess, http.MethodGet, "/poppy/conversations/"+convID+"/events", "", "").WithContext(ctx)
 	req.Header.Set("Accept", "text/event-stream")
-	rec := &flushSignal{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{})}
+	rec := &gatedFlush{ResponseRecorder: httptest.NewRecorder(), parked: make(chan struct{}), release: make(chan struct{})}
 	done := make(chan struct{})
 	go func() { defer close(done); mux.ServeHTTP(rec, req) }()
 
 	select {
-	case <-rec.flushed:
+	case <-rec.parked:
 	case <-ctx.Done():
-		t.Fatal("stream never flushed its initial replay")
+		t.Fatal("stream never sent its headers")
 	}
 	for range 2*conversations.MaxPageLimit + 3 {
 		if _, err := st.AppendCompanyMessage(context.Background(), convID, conversations.Message{Text: new("x")}); err != nil {
@@ -373,13 +393,191 @@ func TestSSELiveBurstBeyondOnePage(t *testing.T) {
 	if _, err := st.Close(context.Background(), owner, convID, "l2", "POST /"+convID+"/close", `{"id":"l2"}`); err != nil {
 		t.Fatal(err)
 	}
-	<-done
-	if ctx.Err() != nil {
+	close(rec.release)
+	select {
+	case <-done:
+	case <-ctx.Done():
 		t.Fatal("stream did not end after the conversation closed")
 	}
 	want := countEvents(t, st, owner, convID)
 	if got := sseIDs(rec.Body.String()); strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("SSE streamed %d events, want all %d in order", len(got), len(want))
+	}
+}
+
+// A stream resumed at the newest event has nothing to replay; it still sends its
+// headers right away instead of at the first event or heartbeat.
+func TestSSESendsHeadersWithEmptyBacklog(t *testing.T) {
+	ag, v := newRegressionAgent(t)
+	h := &conversations.Handler{Verifier: v, Store: conversations.NewMemoryStore()}
+	mux := http.NewServeMux()
+	h.Register(mux, "/poppy/conversations")
+	sess, _ := ag.NewSession(regressionAudience, "usr_sse_empty")
+
+	convID := conversationID(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations",
+		`{"id":"e1","message":{"author":{"type":"agent"},"text":"hi"}}`, "")))
+	var page conversations.EventsResponse
+	if err := json.Unmarshal(serve(mux, signed(t, sess, http.MethodGet, "/poppy/conversations/"+convID+"/events", "", "")).Body.Bytes(), &page); err != nil || page.Cursor == nil {
+		t.Fatalf("read events: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := signed(t, sess, http.MethodGet, "/poppy/conversations/"+convID+"/events", "", "").WithContext(ctx)
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Last-Event-ID", *page.Cursor)
+	rec := &flushSignal{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{})}
+	done := make(chan struct{})
+	go func() { defer close(done); mux.ServeHTTP(rec, req) }()
+
+	select {
+	case <-rec.flushed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream with an empty backlog did not send its headers")
+	}
+	cancel()
+	<-done
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("got %d %q, want a 200 event stream", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	if ids := sseIDs(rec.Body.String()); len(ids) != 0 {
+		t.Fatalf("resumed at the newest event, got %d events", len(ids))
+	}
+}
+
+// stuckStore answers every read with has_more and no events, like a Store whose
+// cursor does not advance.
+type stuckStore struct {
+	*conversations.MemoryStore
+	reads atomic.Int32
+}
+
+func (s *stuckStore) ReadEvents(_ context.Context, _ conversations.Owner, convID, _ string, _ int) (*conversations.EventsResponse, error) {
+	s.reads.Add(1)
+	return &conversations.EventsResponse{ConversationID: convID, HasMore: true}, nil
+}
+
+// endlessStore always has one more event, so only the end of the request stops a
+// stream that drains it.
+type endlessStore struct {
+	*conversations.MemoryStore
+	n atomic.Int64
+}
+
+func (s *endlessStore) ReadEvents(_ context.Context, _ conversations.Owner, convID, _ string, _ int) (*conversations.EventsResponse, error) {
+	time.Sleep(time.Millisecond)
+	id := "evt_" + strconv.FormatInt(s.n.Add(1), 10)
+	return &conversations.EventsResponse{
+		ConversationID: convID,
+		Events:         []conversations.Event{{ID: id, Type: conversations.EventTypeMessage}},
+		Cursor:         &id,
+		HasMore:        true,
+	}, nil
+}
+
+// openStream starts a stream on st and returns once it sent its headers.
+func openStream(t *testing.T, st conversations.Store, userID string) (cancel func(), done <-chan struct{}) {
+	t.Helper()
+	ag, v := newRegressionAgent(t)
+	h := &conversations.Handler{Verifier: v, Store: st}
+	mux := http.NewServeMux()
+	h.Register(mux, "/poppy/conversations")
+	sess, _ := ag.NewSession(regressionAudience, userID)
+
+	ctx, cancelCtx := context.WithCancel(context.Background())
+	req := signed(t, sess, http.MethodGet, "/poppy/conversations/cnv_fake/events", "", "").WithContext(ctx)
+	req.Header.Set("Accept", "text/event-stream")
+	rec := &flushSignal{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{})}
+	finished := make(chan struct{})
+	go func() { defer close(finished); mux.ServeHTTP(rec, req) }()
+	select {
+	case <-rec.flushed:
+	case <-time.After(2 * time.Second):
+		cancelCtx()
+		t.Fatal("stream never sent its headers")
+	}
+	return cancelCtx, finished
+}
+
+// A Store that reports has_more without progress must not make the stream spin.
+func TestSSEStopsDrainingWithoutProgress(t *testing.T) {
+	st := &stuckStore{MemoryStore: conversations.NewMemoryStore()}
+	cancel, done := openStream(t, st, "usr_sse_stuck")
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	<-done
+	if got := st.reads.Load(); got != 1 {
+		t.Fatalf("stream read %d pages from a Store that made no progress, want 1", got)
+	}
+}
+
+// A stream that is still draining stops when its request ends.
+func TestSSEStopsDrainingWhenRequestEnds(t *testing.T) {
+	st := &endlessStore{MemoryStore: conversations.NewMemoryStore()}
+	cancel, done := openStream(t, st, "usr_sse_endless")
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream kept draining after its request ended")
+	}
+}
+
+// lateEventStore appends an event right after the stream's first read, i.e. before
+// the stream starts waiting for notifications.
+type lateEventStore struct {
+	*conversations.MemoryStore
+	once sync.Once
+}
+
+func (s *lateEventStore) ReadEvents(ctx context.Context, owner conversations.Owner, convID, cursor string, limit int) (*conversations.EventsResponse, error) {
+	resp, err := s.MemoryStore.ReadEvents(ctx, owner, convID, cursor, limit)
+	s.once.Do(func() {
+		_, _ = s.AppendCompanyMessage(ctx, convID, conversations.Message{Text: new("late")})
+	})
+	return resp, err
+}
+
+// flushCount counts Flush calls.
+type flushCount struct {
+	*httptest.ResponseRecorder
+	n atomic.Int32
+}
+
+func (f *flushCount) Flush() {
+	f.ResponseRecorder.Flush()
+	f.n.Add(1)
+}
+
+// An event appended between the stream's first read and its wait is still delivered.
+func TestSSEDeliversEventAfterFirstRead(t *testing.T) {
+	ag, v := newRegressionAgent(t)
+	st := &lateEventStore{MemoryStore: conversations.NewMemoryStore()}
+	h := &conversations.Handler{Verifier: v, Store: st}
+	mux := http.NewServeMux()
+	h.Register(mux, "/poppy/conversations")
+	sess, _ := ag.NewSession(regressionAudience, "usr_sse_late")
+	convID := conversationID(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations",
+		`{"id":"t1","message":{"author":{"type":"agent"},"text":"hi"}}`, "")))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := signed(t, sess, http.MethodGet, "/poppy/conversations/"+convID+"/events", "", "").WithContext(ctx)
+	req.Header.Set("Accept", "text/event-stream")
+	rec := &flushCount{ResponseRecorder: httptest.NewRecorder()}
+	done := make(chan struct{})
+	go func() { defer close(done); mux.ServeHTTP(rec, req) }()
+
+	// Headers, the opening message, then the late event: three flushes.
+	deadline := time.Now().Add(2 * time.Second)
+	for rec.n.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if got := len(sseIDs(rec.Body.String())); got != 2 {
+		t.Fatalf("stream delivered %d events, want the opening message and the late event", got)
 	}
 }
 

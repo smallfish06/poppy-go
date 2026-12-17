@@ -5,10 +5,12 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,6 +40,8 @@ func TestIsPublicIP(t *testing.T) {
 		"::10.0.0.1",              // IPv4-compatible (deprecated)
 		"64:ff9b::a9fe:a9fe",      // NAT64 -> 169.254.169.254
 		"64:ff9b::a00:1",          // NAT64 -> 10.0.0.1
+		"64:ff9b::7f00:1",         // NAT64 -> 127.0.0.1
+		"64:ff9b::1:808:808",      // outside the NAT64 /96
 		"64:ff9b:1::a00:1",        // local-use NAT64
 		"2002:a00:1::1",           // 6to4 -> 10.0.0.1
 		"2001:0:4136:e378::1",     // Teredo
@@ -49,13 +53,22 @@ func TestIsPublicIP(t *testing.T) {
 		"ff02::1",      // multicast
 		"fe80::1%eth0", // zoned
 		"2606:4700:4700::1111%eth0",
+		"::ffff:8.8.8.8%eth0",
+		"64:ff9b::808:808%eth0",
 	}
 	for _, s := range blocked {
 		if identity.IsPublicIP(netip.MustParseAddr(s)) {
 			t.Errorf("IsPublicIP(%s) = true, want false", s)
 		}
 	}
-	allowed := []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:8.8.8.8"}
+	allowed := []string{
+		"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:8.8.8.8",
+		"64:ff9b::808:808", // NAT64 -> 8.8.8.8 (DNS64 on IPv6-only networks)
+		// Just outside each special-purpose range.
+		"1.0.0.1", "100.128.0.1", "192.0.1.1", "192.0.3.1", "192.88.100.1", "198.17.255.254",
+		"198.20.0.1", "198.51.101.1", "203.0.114.1", "223.255.255.254",
+		"2001:200::1", "2001:db9::1", "2003::1", "3fff:1000::1",
+	}
 	for _, s := range allowed {
 		if !identity.IsPublicIP(netip.MustParseAddr(s)) {
 			t.Errorf("IsPublicIP(%s) = false, want true", s)
@@ -80,12 +93,30 @@ func TestSafeTransportIgnoresProxyEnvironment(t *testing.T) {
 
 func TestSafeTransportRefusesNonPublicDial(t *testing.T) {
 	tr := identity.NewSafeTransport(false)
-	for _, addr := range []string{"127.0.0.1:443", "[64:ff9b::a9fe:a9fe]:443", "[::ffff:10.0.0.1]:443", "localhost:443"} {
+	for _, addr := range []string{"127.0.0.1:443", "[64:ff9b::a9fe:a9fe]:443", "[::ffff:10.0.0.1]:443", "[fe80::1%eth0]:443"} {
 		conn, err := tr.DialContext(t.Context(), "tcp", addr)
 		if err == nil {
 			_ = conn.Close()
 			t.Errorf("DialContext(%s) succeeded; want refusal", addr)
+			continue
 		}
+		if !strings.Contains(err.Error(), "non-public IP") {
+			t.Errorf("DialContext(%s) error = %v; want the non-public IP refusal", addr, err)
+		}
+	}
+
+	// A host name is refused when it resolves to a non-public address.
+	if ips, err := net.DefaultResolver.LookupNetIP(t.Context(), "ip", "localhost"); err != nil || len(ips) == 0 {
+		t.Log("localhost does not resolve here; skipping the host name case")
+		return
+	}
+	conn, err := tr.DialContext(t.Context(), "tcp", "localhost:443")
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("DialContext(localhost:443) succeeded; want refusal")
+	}
+	if !strings.Contains(err.Error(), "resolved to non-public IP") {
+		t.Errorf("DialContext(localhost:443) error = %v; want the non-public IP refusal", err)
 	}
 }
 
