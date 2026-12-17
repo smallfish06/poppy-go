@@ -186,22 +186,7 @@ Tested with Go `-race` unit/adversarial suites and the official **[Personal Agen
 | **2. Interfaces** | **65 passed, 0 failed, 0 warnings, 0 skipped (100%)** | `openapi.*` (2), `mcp.*` (4), `tasks.*` (3), `feedback.*` (4), `web.*` (12), `conversations.*` (40, including SSE + `Last-Event-ID`, `wait`, cursors, idempotency, Direct Conversations, closing) |
 | **4. Extensions** | **1 passed, 0 failed, 0 warnings** | `extensions.not-returned` |
 
-To reproduce the validator run (Node 22.18 or later), serve the validator's test Personal Agent from the example server and trust the server's self-signed certificate:
-
-```bash
-# In the personal-agent-protocol repository: create the test Personal Agent in .poppy/.
-node kit/company/validate/index.ts keygen --base-url https://127.0.0.1:8443/poppy-test
-
-# In this repository: serve it under /poppy-test/ and write the server's certificate.
-go run ./examples/company-server -addr 127.0.0.1:8443 -allow-private-ips \
-  -test-agent-dir /path/to/personal-agent-protocol/.poppy -cert-out /tmp/company.pem
-
-# In the personal-agent-protocol repository: run every milestone.
-NODE_EXTRA_CA_CERTS=/tmp/company.pem node kit/company/validate/index.ts check https://127.0.0.1:8443 \
-  --milestone all --allow-private-addresses
-```
-
-`-allow-private-ips` (local testing only) lets the server fetch the test agent's `client_id` and `jwks_uri` from `127.0.0.1` and accept its self-signed certificate; without it the server refuses them and most Session, client assertion, and Interfaces checks end inconclusive or skipped.
+To reproduce the validator run, follow the steps in [CONTRIBUTING.md](CONTRIBUTING.md#before-opening-a-pr).
 
 Run tests locally:
 

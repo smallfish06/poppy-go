@@ -26,11 +26,20 @@ make check
 
 (`make check` runs `go vet ./...`, `go fix -diff ./...`, `go test -race ./...`, and `golangci-lint`.)
 
-To validate end-to-end against the official Personal Agent Protocol 1.0 Company Validator locally:
+To validate end-to-end against the official Personal Agent Protocol 1.0 Company Validator locally, run these from the repository root with Node 22.18 or later, where `$PAP` is a clone of [personal-agent-protocol](https://github.com/personal-agent-protocol/personal-agent-protocol):
 
 ```bash
+# 1. Create the validator's test Personal Agent in .poppy/ (git-ignored).
+node "$PAP/kit/company/validate/index.ts" keygen --base-url https://127.0.0.1:18443/poppy-test
+
+# 2. Serve the example Company with the test Personal Agent under /poppy-test/, and write its self-signed certificate.
 go run ./examples/company-server -addr 127.0.0.1:18443 -allow-private-ips -cert-out local-cert.pem -test-agent-dir .poppy
+
+# 3. In a second terminal, from the same directory: run every milestone.
+NODE_EXTRA_CA_CERTS=local-cert.pem node "$PAP/kit/company/validate/index.ts" check https://127.0.0.1:18443 --milestone all --allow-private-addresses
 ```
+
+`-allow-private-ips` (local testing only) lets the example server fetch the test Personal Agent's `client_id` and `jwks_uri` from `127.0.0.1` and accept its self-signed certificate. Without it, most Session, client assertion, and Interfaces checks end inconclusive or skipped.
 
 ## Issues & Conduct
 
