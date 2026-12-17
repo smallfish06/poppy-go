@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -39,6 +40,11 @@ const (
 	// DefaultDiscoveryMaxBodyBytes bounds discovery HTTP response bodies.
 	DefaultDiscoveryMaxBodyBytes int64 = 256 * 1024
 )
+
+// methodRE matches a method that upper-cases to session-jwt.schema.json's htm
+// pattern ^[A-Z]+$. It is checked before upper-casing, because strings.ToUpper
+// maps some non-ASCII letters to ASCII ones ("ſ" to "S").
+var methodRE = regexp.MustCompile(`^[A-Za-z]+$`)
 
 // DiscoveredCompany holds the verified result of discovering a Company per Poppy 1.0 §3 & §3.2.
 type DiscoveredCompany struct {
@@ -746,7 +752,7 @@ func (s *Session) RotateDelegatedKey() error {
 // character such as "M-SEARCH" or "GE T", returns an error instead of a JWT that
 // Companies refuse.
 func (s *Session) SignSessionJWT(method, targetURL, accessToken string) (string, error) {
-	if !isASCIILetters(method) {
+	if !methodRE.MatchString(method) {
 		return "", fmt.Errorf("invalid Session JWT method %q: htm must be ASCII letters (session-jwt.schema.json)", method)
 	}
 	htu, err := poppy.NormalizeHTU(targetURL)
@@ -836,20 +842,6 @@ func (s *Session) SignRequest(req *http.Request) error {
 		req.Header.Set(poppy.HeaderExtensions, ext)
 	}
 	return nil
-}
-
-// isASCIILetters reports whether s is one or more ASCII letters, so that
-// strings.ToUpper(s) matches session-jwt.schema.json's htm pattern ^[A-Z]+$.
-func isASCIILetters(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := range len(s) {
-		if c := s[i]; (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
-			return false
-		}
-	}
-	return true
 }
 
 func randomID(nBytes int) (string, error) {
