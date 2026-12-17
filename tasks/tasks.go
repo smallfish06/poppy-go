@@ -277,9 +277,9 @@ func StaticProvider(resp *Response) (Provider, error) {
 	}, nil
 }
 
-// TasksHandler returns an http.Handler for GET {tasks.endpoint} (§9).
+// Handler returns an http.Handler for GET {tasks.endpoint} (§9).
 // It verifies the Poppy-Session header via verifier before calling provider.
-func TasksHandler(verifier *session.Verifier, provider Provider) http.Handler {
+func Handler(verifier *session.Verifier, provider Provider) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")

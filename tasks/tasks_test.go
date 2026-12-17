@@ -102,7 +102,7 @@ func TestTasksValidationAndHandlers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	th := tasks.TasksHandler(v, prov)
+	th := tasks.Handler(v, prov)
 
 	// Missing Session header -> 400 invalid_session
 	recNoSess := httptest.NewRecorder()

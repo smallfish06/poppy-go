@@ -134,7 +134,7 @@ tasksProvider, _ := tasks.StaticProvider(&tasks.Response{
 	ExcludedTasks: []tasks.ExcludedTask{{Task: "Close account permanently"}},
 	Feedback:      &tasks.FeedbackConfig{Endpoint: "https://api.example.com/poppy/feedback"},
 })
-mux.Handle("/poppy/tasks", tasks.TasksHandler(verifier, tasksProvider))
+mux.Handle("/poppy/tasks", tasks.Handler(verifier, tasksProvider))
 mux.Handle("/poppy/feedback", tasks.FeedbackHandler(verifier, func(ctx context.Context, sess *session.Result, rep tasks.FeedbackReport) (*tasks.Alternative, error) {
 	// Return nil for 202 Accepted (empty body), or *tasks.Alternative for 200 OK.
 	return nil, nil

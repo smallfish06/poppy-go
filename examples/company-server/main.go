@@ -287,7 +287,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("tasks provider: %v", err)
 	}
-	mux.Handle("/poppy/tasks", tasks.TasksHandler(sessVerifier, tasksProv))
+	mux.Handle("/poppy/tasks", tasks.Handler(sessVerifier, tasksProv))
 	mux.Handle("/poppy/feedback", tasks.FeedbackHandler(sessVerifier, func(_ context.Context, _ *session.Result, _ tasks.FeedbackReport) (*tasks.Alternative, error) {
 		return &tasks.Alternative{
 			Instructions: "Try searching items with the MCP server.",
