@@ -190,6 +190,8 @@ type Handler struct {
 
 	// Now overrides time.Now for deterministic tests.
 	Now func() time.Time
+
+	storeOnce sync.Once
 }
 
 // Register mounts step 1/3 at basePath and step 2 at basePath+"/authorize" on mux.
@@ -229,10 +231,14 @@ func (h *Handler) ttl() time.Duration {
 	return DefaultCodeTTL
 }
 
+// store returns h.Store, defaulting it to a MemoryStore exactly once so that
+// concurrent requests on a Handler without a Store share one store race-free.
 func (h *Handler) store() Store {
-	if h.Store == nil {
-		h.Store = NewMemoryStore()
-	}
+	h.storeOnce.Do(func() {
+		if h.Store == nil {
+			h.Store = NewMemoryStore()
+		}
+	})
 	return h.Store
 }
 

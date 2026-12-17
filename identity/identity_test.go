@@ -19,16 +19,72 @@ import (
 )
 
 func TestIsPublicIP(t *testing.T) {
-	blocked := []string{"127.0.0.1", "::1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "fe80::1"}
+	blocked := []string{
+		"127.0.0.1", "::1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "fe80::1",
+		// IANA special-purpose IPv4 ranges.
+		"0.1.2.3",         // 0.0.0.0/8 "this network"
+		"192.0.0.1",       // IETF protocol assignments
+		"192.0.2.1",       // TEST-NET-1
+		"192.88.99.1",     // 6to4 relay anycast
+		"198.18.0.1",      // benchmarking
+		"198.51.100.1",    // TEST-NET-2
+		"203.0.113.1",     // TEST-NET-3
+		"240.0.0.1",       // reserved
+		"255.255.255.255", // limited broadcast
+		"224.0.0.1",       // multicast
+		// IPv4-mapped / IPv4-embedding IPv6 forms of internal destinations.
+		"::ffff:10.0.0.1", // IPv4-mapped
+		"::ffff:169.254.169.254",
+		"::10.0.0.1",              // IPv4-compatible (deprecated)
+		"64:ff9b::a9fe:a9fe",      // NAT64 -> 169.254.169.254
+		"64:ff9b::a00:1",          // NAT64 -> 10.0.0.1
+		"64:ff9b:1::a00:1",        // local-use NAT64
+		"2002:a00:1::1",           // 6to4 -> 10.0.0.1
+		"2001:0:4136:e378::1",     // Teredo
+		"2001:db8::1",             // documentation
+		"3fff::1",                 // documentation (RFC 9637)
+		"100::1",                  // discard-only
+		"5f00::1",                 // SRv6 SIDs
+		"fc00::1", "fd12:3456::1", // ULA
+		"ff02::1",      // multicast
+		"fe80::1%eth0", // zoned
+		"2606:4700:4700::1111%eth0",
+	}
 	for _, s := range blocked {
 		if identity.IsPublicIP(netip.MustParseAddr(s)) {
 			t.Errorf("IsPublicIP(%s) = true, want false", s)
 		}
 	}
-	allowed := []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"}
+	allowed := []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:8.8.8.8"}
 	for _, s := range allowed {
 		if !identity.IsPublicIP(netip.MustParseAddr(s)) {
 			t.Errorf("IsPublicIP(%s) = false, want true", s)
+		}
+	}
+	if identity.IsPublicIP(netip.Addr{}) {
+		t.Error("IsPublicIP(zero Addr) = true, want false")
+	}
+}
+
+func TestSafeTransportIgnoresProxyEnvironment(t *testing.T) {
+	// With a proxy, DialContext would vet the proxy's address instead of the
+	// agent-supplied destination, so the safe transport must never use one.
+	t.Setenv("HTTPS_PROXY", "http://203.0.113.10:3128")
+	t.Setenv("HTTP_PROXY", "http://203.0.113.10:3128")
+	for _, allowPrivate := range []bool{false, true} {
+		if tr := identity.NewSafeTransport(allowPrivate); tr.Proxy != nil {
+			t.Errorf("NewSafeTransport(%v).Proxy is set; want nil", allowPrivate)
+		}
+	}
+}
+
+func TestSafeTransportRefusesNonPublicDial(t *testing.T) {
+	tr := identity.NewSafeTransport(false)
+	for _, addr := range []string{"127.0.0.1:443", "[64:ff9b::a9fe:a9fe]:443", "[::ffff:10.0.0.1]:443", "localhost:443"} {
+		conn, err := tr.DialContext(t.Context(), "tcp", addr)
+		if err == nil {
+			_ = conn.Close()
+			t.Errorf("DialContext(%s) succeeded; want refusal", addr)
 		}
 	}
 }

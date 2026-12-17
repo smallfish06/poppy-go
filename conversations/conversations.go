@@ -197,18 +197,43 @@ type CachedResponse struct {
 	Body          []byte
 }
 
+// ErrAccountRequired is returned by Store methods when the conversation already uses
+// the User's account and the request has no access token for it (§8.2, §8.11).
+// Handler answers it with an HTTP 401 challenge (see Handler.AccountChallenges);
+// the conversation stays open.
+var ErrAccountRequired = errors.New("conversation uses the User's account; request has no access token for it")
+
 // Store persists conversations, events, per-user request IDs, and live event notifications.
 // Implement this interface with Postgres + Redis Pub/Sub for multi-replica deployments.
+//
+// Every method that takes an Owner MUST apply the §8.2 ownership rules before acting:
+//   - a different ClientID or UserID: *poppy.Error conversation_not_found;
+//   - the conversation uses an account and Owner.AccountID is empty: ErrAccountRequired;
+//   - the conversation uses an account and Owner.AccountID differs: conversation_not_found;
+//   - the conversation uses no account yet and Owner.AccountID is set: the conversation
+//     now uses that account, and the request continues.
 type Store interface {
 	// LookupRequestID checks whether (clientID, userID, reqID) was already accepted.
+	// Handler does not use it to decide whether to run OnMessage (see the created
+	// result of Start and AppendUserMessage), since a separate lookup races with
+	// concurrent retries of the same request.
 	LookupRequestID(ctx context.Context, clientID, userID, reqID string) (*CachedResponse, bool, error)
 
 	// Start creates a new conversation (or Direct Conversation if parentID != ""), records the
 	// optional opening message event, and saves the idempotency record atomically.
-	Start(ctx context.Context, owner Owner, req StartRequest, actionKey, canonicalBody string) (convID string, cached CachedResponse, err error)
+	//
+	// created reports whether this call accepted the request ID for the first time. When
+	// (clientID, userID, req.ID) was already accepted with the same actionKey and
+	// canonicalBody, Start returns the stored response with created == false and must not
+	// create anything. The check and the record MUST be one atomic step (e.g. a single
+	// transaction or INSERT ... ON CONFLICT), because Handler runs OnMessage only when
+	// created is true: two concurrent retries must not both see created == true.
+	Start(ctx context.Context, owner Owner, req StartRequest, actionKey, canonicalBody string) (convID string, cached CachedResponse, created bool, err error)
 
 	// AppendUserMessage records a follow-up user message event and saves the idempotency record.
-	AppendUserMessage(ctx context.Context, owner Owner, convID string, req MessageRequest, actionKey, canonicalBody string) (Event, CachedResponse, error)
+	// created has the same meaning and atomicity requirement as in Start; on an idempotent
+	// replay the returned Event is the zero value.
+	AppendUserMessage(ctx context.Context, owner Owner, convID string, req MessageRequest, actionKey, canonicalBody string) (ev Event, cached CachedResponse, created bool, err error)
 
 	// AppendCompanyMessage appends a company agent or human message event and wakes waiters.
 	AppendCompanyMessage(ctx context.Context, convID string, msg Message) (Event, error)
@@ -298,17 +323,23 @@ func (m *MemoryStore) appendEventLocked(c *memConversation, ev Event) Event {
 	return ev
 }
 
-func (m *MemoryStore) checkOwnerLocked(c *memConversation, owner Owner) bool {
+// checkOwnerLocked applies the §8.2 ownership table. It returns nil when owner may
+// act on c, binding c to owner's account if c uses none yet.
+func (m *MemoryStore) checkOwnerLocked(c *memConversation, owner Owner) error {
 	if c == nil || c.owner.ClientID != owner.ClientID || c.owner.UserID != owner.UserID {
-		return false
+		return poppy.ConversationNotFound("conversation not found")
 	}
-	if c.owner.AccountID != "" && owner.AccountID != "" && c.owner.AccountID != owner.AccountID {
-		return false
+	switch {
+	case c.owner.AccountID == "":
+		if owner.AccountID != "" {
+			c.owner.AccountID = owner.AccountID
+		}
+	case owner.AccountID == "":
+		return ErrAccountRequired
+	case owner.AccountID != c.owner.AccountID:
+		return poppy.ConversationNotFound("conversation not found")
 	}
-	if c.owner.AccountID == "" && owner.AccountID != "" {
-		c.owner.AccountID = owner.AccountID
-	}
-	return true
+	return nil
 }
 
 func (m *MemoryStore) checkIdempotencyLocked(clientID, userID, reqID, actionKey, canonicalBody string) (*CachedResponse, *poppy.Error) {
@@ -335,29 +366,32 @@ func (m *MemoryStore) LookupRequestID(_ context.Context, clientID, userID, reqID
 }
 
 // Start implements Store.Start in memory.
-func (m *MemoryStore) Start(_ context.Context, owner Owner, req StartRequest, actionKey, canonicalBody string) (string, CachedResponse, error) {
+func (m *MemoryStore) Start(_ context.Context, owner Owner, req StartRequest, actionKey, canonicalBody string) (string, CachedResponse, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if cached, conflict := m.checkIdempotencyLocked(owner.ClientID, owner.UserID, req.ID, actionKey, canonicalBody); conflict != nil {
-		return "", CachedResponse{}, conflict
+		return "", CachedResponse{}, false, conflict
 	} else if cached != nil {
 		var resp ConversationResponse
 		_ = json.Unmarshal(cached.Body, &resp)
-		return resp.ConversationID, *cached, nil
+		return resp.ConversationID, *cached, false, nil
 	}
 
 	var parent *memConversation
 	if req.ParentConversationID != "" {
 		parent = m.convs[req.ParentConversationID]
-		if !m.checkOwnerLocked(parent, owner) {
-			return "", CachedResponse{}, poppy.ConversationNotFound("parent conversation not found")
+		if err := m.checkOwnerLocked(parent, owner); err != nil {
+			if errors.Is(err, ErrAccountRequired) {
+				return "", CachedResponse{}, false, err
+			}
+			return "", CachedResponse{}, false, poppy.ConversationNotFound("parent conversation not found")
 		}
 		if parent.state.Closed {
-			return "", CachedResponse{}, poppy.ConversationClosed("parent conversation is closed")
+			return "", CachedResponse{}, false, poppy.ConversationClosed("parent conversation is closed")
 		}
 		if parent.openDirect != "" {
-			return "", CachedResponse{}, poppy.DirectConversationOpen(parent.openDirect, "a direct conversation is already open on this parent")
+			return "", CachedResponse{}, false, poppy.DirectConversationOpen(parent.openDirect, "a direct conversation is already open on this parent")
 		}
 	}
 
@@ -401,26 +435,26 @@ func (m *MemoryStore) Start(_ context.Context, owner Owner, req StartRequest, ac
 		Body:          body,
 	}
 	m.requests[reqMapKey(owner.ClientID, owner.UserID, req.ID)] = cached
-	return convID, cached, nil
+	return convID, cached, true, nil
 }
 
 // AppendUserMessage implements Store.AppendUserMessage in memory.
-func (m *MemoryStore) AppendUserMessage(_ context.Context, owner Owner, convID string, req MessageRequest, actionKey, canonicalBody string) (Event, CachedResponse, error) {
+func (m *MemoryStore) AppendUserMessage(_ context.Context, owner Owner, convID string, req MessageRequest, actionKey, canonicalBody string) (Event, CachedResponse, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if cached, conflict := m.checkIdempotencyLocked(owner.ClientID, owner.UserID, req.ID, actionKey, canonicalBody); conflict != nil {
-		return Event{}, CachedResponse{}, conflict
+		return Event{}, CachedResponse{}, false, conflict
 	} else if cached != nil {
-		return Event{}, *cached, nil
+		return Event{}, *cached, false, nil
 	}
 
 	c := m.convs[convID]
-	if !m.checkOwnerLocked(c, owner) {
-		return Event{}, CachedResponse{}, poppy.ConversationNotFound("conversation not found")
+	if err := m.checkOwnerLocked(c, owner); err != nil {
+		return Event{}, CachedResponse{}, false, err
 	}
 	if c.state.Closed {
-		return Event{}, CachedResponse{}, poppy.ConversationClosed("conversation is closed")
+		return Event{}, CachedResponse{}, false, poppy.ConversationClosed("conversation is closed")
 	}
 
 	recorded := *req.Message
@@ -439,7 +473,7 @@ func (m *MemoryStore) AppendUserMessage(_ context.Context, owner Owner, convID s
 		Body:          body,
 	}
 	m.requests[reqMapKey(owner.ClientID, owner.UserID, req.ID)] = cached
-	return ev, cached, nil
+	return ev, cached, true, nil
 }
 
 // AppendCompanyMessage implements Store.AppendCompanyMessage in memory.
@@ -493,8 +527,8 @@ func (m *MemoryStore) RequestHandoff(_ context.Context, owner Owner, convID, req
 	}
 
 	c := m.convs[convID]
-	if !m.checkOwnerLocked(c, owner) {
-		return CachedResponse{}, poppy.ConversationNotFound("conversation not found")
+	if err := m.checkOwnerLocked(c, owner); err != nil {
+		return CachedResponse{}, err
 	}
 	if c.state.Closed {
 		return CachedResponse{}, poppy.ConversationClosed("conversation is closed")
@@ -531,8 +565,8 @@ func (m *MemoryStore) CancelHandoff(_ context.Context, owner Owner, convID, reqI
 	}
 
 	c := m.convs[convID]
-	if !m.checkOwnerLocked(c, owner) {
-		return CachedResponse{}, poppy.ConversationNotFound("conversation not found")
+	if err := m.checkOwnerLocked(c, owner); err != nil {
+		return CachedResponse{}, err
 	}
 	if c.state.Closed {
 		return CachedResponse{}, poppy.ConversationClosed("conversation is closed")
@@ -570,8 +604,8 @@ func (m *MemoryStore) Close(_ context.Context, owner Owner, convID, reqID, actio
 	}
 
 	c := m.convs[convID]
-	if !m.checkOwnerLocked(c, owner) {
-		return CachedResponse{}, poppy.ConversationNotFound("conversation not found")
+	if err := m.checkOwnerLocked(c, owner); err != nil {
+		return CachedResponse{}, err
 	}
 	if !c.state.Closed {
 		c.state.Closed = true
@@ -612,8 +646,8 @@ func (m *MemoryStore) ReadEvents(_ context.Context, owner Owner, convID, cursor 
 	defer m.mu.Unlock()
 
 	c := m.convs[convID]
-	if !m.checkOwnerLocked(c, owner) {
-		return nil, poppy.ConversationNotFound("conversation not found")
+	if err := m.checkOwnerLocked(c, owner); err != nil {
+		return nil, err
 	}
 	startIdx := 0
 	if cursor != "" {
@@ -701,6 +735,13 @@ type Handler struct {
 	// ResolveAccount optionally validates signed-in access tokens.
 	ResolveAccount AccountResolver
 
+	// AccountChallenges are sent in WWW-Authenticate, with HTTP 401 and no error code, when a
+	// request without an access token targets a conversation that already uses the User's
+	// account (§8.2, §8.11, §7). Include one challenge per scheme the endpoint accepts (e.g.
+	// Bearer and DPoP), with Scope set to the scopes the Personal Agent must sign in for.
+	// Defaults to a single bare "Bearer" challenge.
+	AccountChallenges []poppy.Challenge
+
 	// MaxWait caps the ?wait=N query parameter duration (defaults to 30s).
 	MaxWait time.Duration
 
@@ -712,6 +753,8 @@ type Handler struct {
 
 	// BasePath is the mount prefix stripped before routing (e.g. "/poppy/conversations").
 	BasePath string
+
+	storeOnce sync.Once
 }
 
 // Register mounts the conversation routes on mux at basePath (e.g. "/poppy/conversations").
@@ -725,10 +768,14 @@ func (h *Handler) Register(mux *http.ServeMux, basePath string) {
 	mux.Handle(clean+"/", h)
 }
 
+// store returns h.Store, defaulting it to a MemoryStore exactly once so that
+// concurrent requests on a Handler without a Store share one store race-free.
 func (h *Handler) store() Store {
-	if h.Store == nil {
-		h.Store = NewMemoryStore()
-	}
+	h.storeOnce.Do(func() {
+		if h.Store == nil {
+			h.Store = NewMemoryStore()
+		}
+	})
 	return h.Store
 }
 
@@ -886,14 +933,14 @@ func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request, sess *sess
 		}
 	}
 
-	// Check if this request ID was already accepted before triggering Responder.
-	_, existed, _ := h.store().LookupRequestID(r.Context(), owner.ClientID, owner.UserID, req.ID)
-	convID, cached, err := h.store().Start(r.Context(), owner, req, "POST /", canon)
+	// The Store decides atomically whether this request ID is new (§8.3): only the
+	// request that created the conversation runs the Responder, never a retry.
+	convID, cached, created, err := h.store().Start(r.Context(), owner, req, "POST /", canon)
 	if err != nil {
-		writeStoreError(w, err)
+		h.writeStoreError(w, err)
 		return
 	}
-	if !existed && req.Message != nil && h.OnMessage != nil {
+	if created && req.Message != nil && h.OnMessage != nil {
 		msgCopy := *req.Message
 		msgCopy.ID = req.ID
 		msgCopy.Role = RoleUser
@@ -922,14 +969,13 @@ func (h *Handler) handlePostMessage(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 
-	_, existed, _ := h.store().LookupRequestID(r.Context(), owner.ClientID, owner.UserID, req.ID)
 	actionKey := "POST /" + convID + "/messages"
-	_, cached, err := h.store().AppendUserMessage(r.Context(), owner, convID, req, actionKey, canon)
+	_, cached, created, err := h.store().AppendUserMessage(r.Context(), owner, convID, req, actionKey, canon)
 	if err != nil {
-		writeStoreError(w, err)
+		h.writeStoreError(w, err)
 		return
 	}
-	if !existed && h.OnMessage != nil {
+	if created && h.OnMessage != nil {
 		msgCopy := *req.Message
 		msgCopy.ID = req.ID
 		msgCopy.Role = RoleUser
@@ -963,7 +1009,7 @@ func (h *Handler) handleAction(w http.ResponseWriter, r *http.Request, owner Own
 		cached, err = h.store().Close(r.Context(), owner, convID, req.ID, actionKey, canon)
 	}
 	if err != nil {
-		writeStoreError(w, err)
+		h.writeStoreError(w, err)
 		return
 	}
 	writeCachedResponse(w, cached)
@@ -1024,7 +1070,7 @@ func (h *Handler) handleReadEvents(w http.ResponseWriter, r *http.Request, owner
 	st := h.store()
 	resp, err := st.ReadEvents(r.Context(), owner, convID, cursor, limit)
 	if err != nil {
-		writeStoreError(w, err)
+		h.writeStoreError(w, err)
 		return
 	}
 
@@ -1034,7 +1080,7 @@ func (h *Handler) handleReadEvents(w http.ResponseWriter, r *http.Request, owner
 		// Re-check after subscribing to avoid missed notifications.
 		resp, err = st.ReadEvents(r.Context(), owner, convID, cursor, limit)
 		if err != nil {
-			writeStoreError(w, err)
+			h.writeStoreError(w, err)
 			return
 		}
 		if len(resp.Events) == 0 && !resp.Closed {
@@ -1049,14 +1095,14 @@ func (h *Handler) handleReadEvents(w http.ResponseWriter, r *http.Request, owner
 				case <-timer.C:
 					resp, err = st.ReadEvents(r.Context(), owner, convID, cursor, limit)
 					if err != nil {
-						writeStoreError(w, err)
+						h.writeStoreError(w, err)
 						return
 					}
 					break waitLoop
 				case <-sub:
 					resp, err = st.ReadEvents(r.Context(), owner, convID, cursor, limit)
 					if err != nil {
-						writeStoreError(w, err)
+						h.writeStoreError(w, err)
 						return
 					}
 					if len(resp.Events) > 0 || resp.Closed || (wasWorking && !resp.Working) {
@@ -1078,7 +1124,7 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, owner Owner, 
 	// Validate ownership and cursor BEFORE writing SSE headers.
 	initial, err := st.ReadEvents(r.Context(), owner, convID, cursor, MaxPageLimit)
 	if err != nil {
-		writeStoreError(w, err)
+		h.writeStoreError(w, err)
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -1098,22 +1144,41 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, owner Owner, 
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	writeEvents := func(events []Event) string {
-		last := cursor
-		for _, ev := range events {
-			b, err := json.Marshal(ev)
-			if err != nil {
-				continue
+	// drain streams page and then keeps reading while has_more is true, so the client
+	// gets every event after cursor instead of one page per notification (§8.5, §8.6).
+	// It reports whether the stream should end: the conversation is closed after the
+	// last page, the request is gone, or a read failed.
+	drain := func(page *EventsResponse) bool {
+		for {
+			if r.Context().Err() != nil {
+				return true
 			}
-			_, _ = fmt.Fprintf(w, "id: %s\ndata: %s\n\n", ev.ID, b)
-			last = ev.ID
+			prev := cursor
+			for _, ev := range page.Events {
+				b, err := json.Marshal(ev)
+				if err != nil {
+					continue
+				}
+				_, _ = fmt.Fprintf(w, "id: %s\ndata: %s\n\n", ev.ID, b)
+				cursor = ev.ID
+			}
+			if cursor != prev {
+				flusher.Flush()
+			}
+			// Stop when the backlog is drained, or if a page made no progress (a Store
+			// reporting has_more with no usable events) to avoid spinning on it.
+			if !page.HasMore || cursor == prev {
+				return page.Closed
+			}
+			next, err := st.ReadEvents(r.Context(), owner, convID, cursor, MaxPageLimit)
+			if err != nil {
+				return true
+			}
+			page = next
 		}
-		flusher.Flush()
-		return last
 	}
 
-	cursor = writeEvents(initial.Events)
-	if initial.Closed {
+	if drain(initial) {
 		return
 	}
 
@@ -1132,10 +1197,7 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, owner Owner, 
 			if err != nil {
 				return
 			}
-			if len(next.Events) > 0 {
-				cursor = writeEvents(next.Events)
-			}
-			if next.Closed {
+			if drain(next) {
 				return
 			}
 		}
@@ -1159,7 +1221,17 @@ func writeCachedResponse(w http.ResponseWriter, cached CachedResponse) {
 	_, _ = w.Write(cached.Body)
 }
 
-func writeStoreError(w http.ResponseWriter, err error) {
+func (h *Handler) writeStoreError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrAccountRequired) {
+		// §8.2/§8.11: signed out on a conversation that uses an account -> 401 challenge
+		// with no error code (§7); the conversation stays open.
+		challenges := h.AccountChallenges
+		if len(challenges) == 0 {
+			challenges = []poppy.Challenge{{Scheme: "Bearer"}}
+		}
+		poppy.WriteWWWAuthenticate(w, http.StatusUnauthorized, challenges...)
+		return
+	}
 	if pe, ok := errors.AsType[*poppy.Error](err); ok {
 		pe.WriteJSON(w)
 		return
