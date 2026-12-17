@@ -822,7 +822,7 @@ type ReplyFunc func(ctx context.Context, msg Message) error
 
 // Responder handles incoming user messages asynchronously (or synchronously).
 // While Responder runs, the conversation's `working` state is true; when it returns,
-// `working` is automatically set back to false.
+// `working` is automatically set back to false. ctx is cancelled by Handler.Shutdown.
 // IMPORTANT (§8.4): only include extension content in replies when sess.Extensions
 // declares that extension.
 type Responder func(ctx context.Context, sess *session.Result, convID string, userMsg Message, reply ReplyFunc)
@@ -880,8 +880,16 @@ type Handler struct {
 	BasePath string
 
 	storeOnce sync.Once
-	workingMu sync.Mutex
+
+	lifecycleOnce sync.Once
+	baseCtx       context.Context    // passed to OnMessage; Shutdown cancels it
+	cancelBase    context.CancelFunc // cancels baseCtx
+	idle          chan struct{}      // closed once stopped and pending == 0
+
+	workingMu sync.Mutex // guards working, stopped and pending
 	working   map[string]*workingEntry
+	stopped   bool // Shutdown was called
+	pending   int  // Responders reserved and not yet finished
 }
 
 // workingEntry counts the Responders running on one conversation, so that working is
@@ -943,6 +951,103 @@ func (h *Handler) store() Store {
 		}
 	})
 	return h.Store
+}
+
+// initLifecycle sets up, once, the context Responders run with and the channel
+// Shutdown waits on.
+func (h *Handler) initLifecycle() {
+	h.lifecycleOnce.Do(func() {
+		h.baseCtx, h.cancelBase = context.WithCancel(context.Background())
+		h.idle = make(chan struct{})
+	})
+}
+
+// stopping returns a channel that is closed once Shutdown was called.
+func (h *Handler) stopping() <-chan struct{} {
+	h.initLifecycle()
+	return h.baseCtx.Done()
+}
+
+// Shutdown stops the Handler: it cancels the context passed to OnMessage, ends the
+// Handler's event streams and answers its long polls, then waits until every Responder
+// has returned and its working update and OnResponderPanic call are done, or until ctx
+// is done, in which case it returns ctx.Err().
+//
+// From the first call on, while OnMessage is set, every request that carries a user
+// message gets HTTP 503 with Retry-After and is not accepted, so the Personal Agent can
+// send it again later, to this or another server, with the same request ID (§8.3). This
+// includes a retry of a message accepted before Shutdown: the 503 comes before the
+// Store looks up the request ID. An event stream ends once it has sent the events
+// already recorded (§8.6 lets the Company close a stream at any time; the Personal
+// Agent reconnects with Last-Event-ID), and a long poll (?wait) returns without waiting
+// (§8.5). The other requests are served as before.
+//
+// http.Server.Shutdown waits for open requests, event streams and long polls included,
+// until its context is done. So start Shutdown no later than http.Server.Shutdown, and
+// call it again afterwards to wait for the Responders; Shutdown may be called more than
+// once. For example, with one deadline for both:
+//
+//	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+//	defer cancel()
+//	srv.RegisterOnShutdown(func() { _ = h.Shutdown(ctx) }) // runs once srv stops accepting
+//	err := srv.Shutdown(ctx)                                // does not wait for streams
+//	err = errors.Join(err, h.Shutdown(ctx))                 // waits for the Responders
+func (h *Handler) Shutdown(ctx context.Context) error {
+	h.initLifecycle()
+	h.workingMu.Lock()
+	if !h.stopped {
+		h.stopped = true
+		if h.pending == 0 {
+			close(h.idle)
+		}
+	}
+	h.workingMu.Unlock()
+	h.cancelBase()
+	select {
+	case <-h.idle: // checked first: a done ctx does not hide that nothing runs
+		return nil
+	default:
+	}
+	select {
+	case <-h.idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// reserveResponder counts a Responder before the Store accepts its message, so that
+// Shutdown either waits for that Responder or refuses the request before the message
+// is accepted. It reports false, reserving nothing, once Shutdown was called.
+// dispatchResponder takes a reservation over; otherwise give it back with
+// releaseResponder.
+func (h *Handler) reserveResponder() bool {
+	h.initLifecycle()
+	h.workingMu.Lock()
+	defer h.workingMu.Unlock()
+	if h.stopped {
+		return false
+	}
+	h.pending++
+	return true
+}
+
+func (h *Handler) releaseResponder() {
+	h.workingMu.Lock()
+	defer h.workingMu.Unlock()
+	h.pending--
+	if h.stopped && h.pending == 0 {
+		close(h.idle)
+	}
+}
+
+// writeShuttingDown refuses a request after Shutdown. Retry-After asks the Personal
+// Agent to wait a little before sending it again, by which time this server is likely
+// gone.
+func writeShuttingDown(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, "conversations handler is shutting down", http.StatusServiceUnavailable)
 }
 
 func (h *Handler) maxWait() time.Duration {
@@ -1126,6 +1231,19 @@ func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request, sess *sess
 		}
 	}
 
+	reserved := false
+	if req.Message != nil && h.OnMessage != nil {
+		if reserved = h.reserveResponder(); !reserved {
+			writeShuttingDown(w)
+			return
+		}
+		defer func() {
+			if reserved {
+				h.releaseResponder()
+			}
+		}()
+	}
+
 	// The Store decides atomically whether this request ID is new (§8.3): only the
 	// request that created the conversation runs the Responder, never a retry.
 	convID, cached, created, err := h.store().Start(r.Context(), owner, req, "POST /", canon)
@@ -1133,11 +1251,12 @@ func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request, sess *sess
 		h.writeStoreError(w, err)
 		return
 	}
-	if created && req.Message != nil && h.OnMessage != nil {
+	if created && reserved {
 		msgCopy := *req.Message
 		msgCopy.ID = req.ID
 		msgCopy.Role = RoleUser
 		h.dispatchResponder(sess, convID, msgCopy)
+		reserved = false // the Responder releases it
 	}
 	writeCachedResponse(w, cached)
 }
@@ -1162,17 +1281,31 @@ func (h *Handler) handlePostMessage(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 
+	reserved := false
+	if h.OnMessage != nil {
+		if reserved = h.reserveResponder(); !reserved {
+			writeShuttingDown(w)
+			return
+		}
+		defer func() {
+			if reserved {
+				h.releaseResponder()
+			}
+		}()
+	}
+
 	actionKey := "POST /" + convID + "/messages"
 	_, cached, created, err := h.store().AppendUserMessage(r.Context(), owner, convID, req, actionKey, canon)
 	if err != nil {
 		h.writeStoreError(w, err)
 		return
 	}
-	if created && h.OnMessage != nil {
+	if created && reserved {
 		msgCopy := *req.Message
 		msgCopy.ID = req.ID
 		msgCopy.Role = RoleUser
 		h.dispatchResponder(sess, convID, msgCopy)
+		reserved = false // the Responder releases it
 	}
 	writeCachedResponse(w, cached)
 }
@@ -1208,6 +1341,8 @@ func (h *Handler) handleAction(w http.ResponseWriter, r *http.Request, owner Own
 	writeCachedResponse(w, cached)
 }
 
+// dispatchResponder runs OnMessage for an accepted user message in its own goroutine,
+// taking over a reservation from reserveResponder.
 func (h *Handler) dispatchResponder(sess *session.Result, convID string, userMsg Message) {
 	st := h.store()
 
@@ -1239,13 +1374,14 @@ func (h *Handler) dispatchResponder(sess *session.Result, convID string, userMsg
 	sessCopy := *sess
 	sessCopy.Extensions = slices.Clone(sess.Extensions)
 	go func() {
-		ctx := context.Background()
+		// Released last, so that Shutdown waits for the working update and the panic report.
+		defer h.releaseResponder()
 		defer func() {
 			r := recover()
 			entry.mu.Lock()
 			entry.count--
 			if entry.count == 0 {
-				entry.setWorking(ctx, st, convID, false)
+				entry.setWorking(context.Background(), st, convID, false)
 			} else {
 				entry.mu.Unlock()
 			}
@@ -1265,7 +1401,7 @@ func (h *Handler) dispatchResponder(sess *session.Result, convID string, userMsg
 			_, err := st.AppendCompanyMessage(rctx, convID, msg)
 			return err
 		}
-		h.OnMessage(ctx, &sessCopy, convID, userMsg, reply)
+		h.OnMessage(h.baseCtx, &sessCopy, convID, userMsg, reply)
 	}()
 }
 
@@ -1344,28 +1480,28 @@ func (h *Handler) handleReadEvents(w http.ResponseWriter, r *http.Request, sess 
 		if len(resp.Events) == 0 && !resp.Closed {
 			timer := time.NewTimer(waitDur)
 			defer timer.Stop()
+			stopping := h.stopping()
 			wasWorking := resp.Working
-		waitLoop:
 			for {
+				last := false
 				select {
 				case <-r.Context().Done():
 					return
 				case <-timer.C:
-					resp, err = st.ReadEvents(r.Context(), owner, convID, cursor, limit)
-					if err != nil {
-						h.writeStoreError(w, err)
-						return
-					}
-					break waitLoop
+					last = true
+				case <-stopping:
+					// Handler.Shutdown: answer now (§8.5 lets the Company return sooner),
+					// so that http.Server.Shutdown does not wait for this request.
+					last = true
 				case <-sub:
-					resp, err = st.ReadEvents(r.Context(), owner, convID, cursor, limit)
-					if err != nil {
-						h.writeStoreError(w, err)
-						return
-					}
-					if len(resp.Events) > 0 || resp.Closed || (wasWorking && !resp.Working) {
-						break waitLoop
-					}
+				}
+				resp, err = st.ReadEvents(r.Context(), owner, convID, cursor, limit)
+				if err != nil {
+					h.writeStoreError(w, err)
+					return
+				}
+				if last || len(resp.Events) > 0 || resp.Closed || (wasWorking && !resp.Working) {
+					break
 				}
 			}
 		}
@@ -1497,10 +1633,15 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, sess *session
 
 	heartbeat := time.NewTicker(h.sseHeartbeatInterval())
 	defer heartbeat.Stop()
+	// Handler.Shutdown ends the stream (§8.6: the Company MAY close a stream at any
+	// time), so that http.Server.Shutdown does not wait for it.
+	stopping := h.stopping()
 
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-stopping:
 			return
 		case <-heartbeat.C:
 			if !h.sessionStillValid(r.Context(), sess, owner) {
