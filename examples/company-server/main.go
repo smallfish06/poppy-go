@@ -1,18 +1,26 @@
-// Command company-server runs a reference Poppy 1.0 Company server demonstrating
-// /.well-known/poppy.json, RFC 9728 / RFC 8414 metadata, RFC 7523 private_key_jwt
-// token authentication, OpenAPI 3.1 discovery, and Poppy-Session verification.
+// Command company-server runs a full-featured reference Poppy 1.0 Company server
+// demonstrating every protocol layer in poppy-go:
+//   - /.well-known/poppy.json, RFC 9728, RFC 8414 metadata (discovery)
+//   - RFC 7523 private_key_jwt token endpoint (identity)
+//   - Poppy-Session verification & OpenAPI/MCP resources (session, discovery)
+//   - Tasks, Excluded Tasks, Skills Index, and Feedback (tasks)
+//   - Browser Session Join (webjoin)
+//   - Conversations with long-poll wait and SSE streaming (conversations)
 //
-// It can be validated directly with the official Personal Agent Protocol Node
-// conformance validator (personal-agent-protocol/kit/company/validate).
+// It can be validated end-to-end with the official Personal Agent Protocol 1.0
+// Node conformance validator (personal-agent-protocol/kit/company/validate).
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"flag"
@@ -26,9 +34,12 @@ import (
 	"time"
 
 	"github.com/smallfish06/poppy-go"
+	"github.com/smallfish06/poppy-go/conversations"
 	"github.com/smallfish06/poppy-go/discovery"
 	"github.com/smallfish06/poppy-go/identity"
 	"github.com/smallfish06/poppy-go/session"
+	"github.com/smallfish06/poppy-go/tasks"
+	"github.com/smallfish06/poppy-go/webjoin"
 )
 
 func main() {
@@ -90,11 +101,27 @@ func main() {
 		},
 		Auth: &discovery.Auth{
 			Scopes: map[string]string{
-				"items:read": "Read catalog items and session state",
+				"items:read":               "Read catalog items and session state",
+				webjoin.ScopeBrowserSignIn: "Use the website signed in with your approved access",
 			},
 			ScopeHints: map[string]discovery.ScopeHint{
 				"items:read": {Changes: discovery.ChangesNone, PersonalData: false},
 			},
+		},
+		Agent: &discovery.Agent{
+			Protocols: []discovery.AgentProtocol{
+				{
+					Type:        discovery.AgentProtocolPoppy,
+					Endpoint:    origin + "/poppy/conversations",
+					Description: "Example Company conversational support agent",
+				},
+			},
+		},
+		Tasks: &discovery.Tasks{
+			Endpoint: origin + "/poppy/tasks",
+		},
+		Web: &discovery.Web{
+			BrowserSessionEndpoint: origin + "/poppy/browser-session",
 		},
 		APIs: []discovery.API{
 			{
@@ -112,7 +139,7 @@ func main() {
 	prm := &discovery.ProtectedResourceMetadata{
 		Resource:             origin,
 		AuthorizationServers: []string{origin},
-		ScopesSupported:      []string{"items:read"},
+		ScopesSupported:      []string{"items:read", webjoin.ScopeBrowserSignIn},
 	}
 	asm := &discovery.AuthorizationServerMetadata{
 		Issuer:                                     origin,
@@ -124,7 +151,7 @@ func main() {
 		CodeChallengeMethodsSupported:              []string{"S256"},
 		TokenEndpointAuthMethodsSupported:          []string{"private_key_jwt"},
 		TokenEndpointAuthSigningAlgValuesSupported: []string{"ES256", "PS384"},
-		ScopesSupported:                            []string{"items:read"},
+		ScopesSupported:                            []string{"items:read", webjoin.ScopeBrowserSignIn},
 		ProtectedResources:                         []string{origin},
 		ClientIDMetadataDocumentSupported:          true,
 	}
@@ -133,6 +160,40 @@ func main() {
 	if err := discovery.Register(mux, doc, prm, asm); err != nil {
 		log.Fatalf("register discovery: %v", err)
 	}
+
+	// Optional static serving for local Poppy validator test identity.
+	if *testAgentDir != "" {
+		serveFile := func(name string) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				http.ServeFile(w, r, filepath.Join(*testAgentDir, name))
+			}
+		}
+		mux.HandleFunc("/poppy-test/agent.json", serveFile("agent.json"))
+		mux.HandleFunc("/poppy-test/jwks.json", serveFile("jwks.json"))
+	}
+
+	// §7 OpenAPI 3.1
+	mux.HandleFunc("/openapi.json", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"openapi": "3.1.0",
+			"info":    map[string]any{"title": "Poppy Go Example API", "version": "1.0.0"},
+			"servers": []map[string]any{{"url": origin}},
+			"paths": map[string]any{
+				"/api/items": map[string]any{
+					"get": map[string]any{
+						"operationId": "listItems",
+						"summary":     "Session-verified probe endpoint",
+						"responses":   map[string]any{"200": map[string]any{"description": "OK"}},
+					},
+				},
+			},
+		})
+	})
+
+	// §7 MCP + RFC 9728 protected resource metadata
 	mcpPRM, err := discovery.ProtectedResourceHandler(&discovery.ProtectedResourceMetadata{
 		Resource:               origin + "/mcp",
 		AuthorizationServers:   []string{origin},
@@ -158,40 +219,11 @@ func main() {
 			ResourceMetadata: mcpMetaURL,
 		})
 	})
-	if *testAgentDir != "" {
-		serveFile := func(name string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				http.ServeFile(w, r, filepath.Join(*testAgentDir, name))
-			}
-		}
-		mux.HandleFunc("/poppy-test/agent.json", serveFile("agent.json"))
-		mux.HandleFunc("/poppy-test/jwks.json", serveFile("jwks.json"))
-	}
 
-	mux.HandleFunc("/openapi.json", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "public, max-age=300")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"openapi": "3.1.0",
-			"info":    map[string]any{"title": "Poppy Go Example API", "version": "1.0.0"},
-			"servers": []map[string]any{{"url": origin}},
-			"paths": map[string]any{
-				"/api/items": map[string]any{
-					"get": map[string]any{
-						"summary":   "Session-verified probe endpoint",
-						"responses": map[string]any{"200": map[string]any{"description": "OK"}},
-					},
-				},
-			},
-		})
-	})
-
-	// Session-verified API resource.
+	// §5 Session-verified REST resource
 	itemsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		res, _ := session.FromContext(r.Context())
 		if res.AccessToken != "" {
-			// This example server issues no access tokens, so any token is unknown -> 401 invalid_token.
 			poppy.WriteWWWAuthenticate(w, http.StatusUnauthorized, poppy.Challenge{
 				Scheme: "Bearer",
 				Error:  poppy.CodeInvalidToken,
@@ -209,7 +241,88 @@ func main() {
 	})
 	mux.Handle("/api/items", sessVerifier.Middleware()(itemsHandler))
 
-	// Token endpoint verifying RFC 7523 private_key_jwt client assertions.
+	// §9 Tasks, Excluded Tasks, Skills Index, and Feedback
+	skillContent := "# Example Skill\n\nUse `listItems` on OpenAPI or `items.search` on MCP.\n"
+	skillDigest := sha256.Sum256([]byte(skillContent))
+	mux.HandleFunc("/skills/catalog/SKILL.md", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_, _ = w.Write([]byte(skillContent))
+	})
+
+	tasksResp := &tasks.Response{
+		ExcludedTasks: []tasks.ExcludedTask{
+			{
+				Task: "Delete company account permanently",
+				Alternative: &tasks.Alternative{
+					Instructions: "Use the account settings page or inspect items first via the catalog API.",
+					References: []tasks.Reference{
+						{Type: tasks.ReferenceTypeWeb, URL: origin + "/settings"},
+						{Type: tasks.ReferenceTypeOpenAPI, URL: origin + "/openapi.json", OperationID: "listItems"},
+						{Type: tasks.ReferenceTypeMCP, URL: origin + "/mcp", Tool: "items.search"},
+					},
+				},
+			},
+		},
+		SkillIndex: &tasks.SkillIndex{
+			Schema: tasks.SkillIndexSchemaV020,
+			Skills: []tasks.Skill{
+				{
+					Name:        "catalog-guide",
+					Description: "How to search the example catalog",
+					Type:        tasks.SkillTypeMarkdown,
+					URL:         "/skills/catalog/SKILL.md",
+					Digest:      "sha256:" + hex.EncodeToString(skillDigest[:]),
+				},
+			},
+		},
+		Feedback: &tasks.FeedbackConfig{
+			Endpoint: origin + "/poppy/feedback",
+		},
+	}
+	if err := tasksResp.ValidateReferencesAgainstAPIs(doc.APIs); err != nil {
+		log.Fatalf("tasks reference mismatch: %v", err)
+	}
+	tasksProv, err := tasks.StaticProvider(tasksResp)
+	if err != nil {
+		log.Fatalf("tasks provider: %v", err)
+	}
+	mux.Handle("/poppy/tasks", tasks.TasksHandler(sessVerifier, tasksProv))
+	mux.Handle("/poppy/feedback", tasks.FeedbackHandler(sessVerifier, func(_ context.Context, _ *session.Result, _ tasks.FeedbackReport) (*tasks.Alternative, error) {
+		return &tasks.Alternative{
+			Instructions: "Try searching items with the MCP server.",
+			References: []tasks.Reference{
+				{Type: tasks.ReferenceTypeMCP, URL: origin + "/mcp", Tool: "items.search"},
+			},
+		}, nil
+	}))
+
+	// §6 Browser Session Join
+	joinHandler := &webjoin.Handler{
+		Verifier: sessVerifier,
+		Store:    webjoin.NewMemoryStore(),
+	}
+	joinHandler.Register(mux, "/poppy/browser-session")
+
+	// §8 Conversations
+	convHandler := &conversations.Handler{
+		Verifier: sessVerifier,
+		Store:    conversations.NewMemoryStore(),
+		OnMessage: func(ctx context.Context, _ *session.Result, _ string, userMsg conversations.Message, reply conversations.ReplyFunc) {
+			txt := "Received your message."
+			_ = reply(ctx, conversations.Message{
+				AsOfRequest: userMsg.ID,
+				Author: conversations.Author{
+					Type: conversations.AuthorTypeAgent,
+					Name: "Example Support Agent",
+				},
+				Text: &txt,
+			})
+		},
+	}
+	convHandler.Register(mux, "/poppy/conversations")
+
+	// §4.1 OAuth Token endpoint verifying RFC 7523 private_key_jwt client assertions
 	mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -226,7 +339,6 @@ func main() {
 			perr.WriteJSON(w)
 			return
 		}
-		// Client assertion verified; any unknown refresh/auth code returns invalid_grant.
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"error":             "invalid_grant",

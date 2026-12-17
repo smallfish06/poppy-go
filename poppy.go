@@ -48,17 +48,23 @@ const (
 	WellKnownAuthorizationServerPath = "/.well-known/oauth-authorization-server"
 )
 
-// Protocol error codes (Poppy 1.0 §3.3, §3.4, §5.3, §5.5, §7, §8.2).
+// Protocol error codes (Poppy 1.0 §3.3, §3.4, §5.3, §5.5, §7, §8.2, §8.13, §9.3).
 const (
-	CodeInvalidSession     = "invalid_session"
-	CodeSessionEnded       = "session_ended"
-	CodeVersionUnsupported = "version_unsupported"
-	CodeExtensionRequired  = "extension_required"
-	CodeVersionMismatch    = "version_mismatch"
-	CodeInvalidClient      = "invalid_client"
-	CodeUnauthorizedClient = "unauthorized_client"
-	CodeInvalidToken       = "invalid_token"
-	CodeInsufficientScope  = "insufficient_scope"
+	CodeInvalidSession         = "invalid_session"
+	CodeSessionEnded           = "session_ended"
+	CodeVersionUnsupported     = "version_unsupported"
+	CodeExtensionRequired      = "extension_required"
+	CodeVersionMismatch        = "version_mismatch"
+	CodeInvalidClient          = "invalid_client"
+	CodeUnauthorizedClient     = "unauthorized_client"
+	CodeInvalidToken           = "invalid_token"
+	CodeInsufficientScope      = "insufficient_scope"
+	CodeInvalidRequest         = "invalid_request"
+	CodeInvalidCursor          = "invalid_cursor"
+	CodeConversationNotFound   = "conversation_not_found"
+	CodeConversationClosed     = "conversation_closed"
+	CodeRequestIDConflict      = "request_id_conflict"
+	CodeDirectConversationOpen = "direct_conversation_open"
 )
 
 // Error represents a structured Poppy JSON protocol error (error.schema.json).
@@ -98,11 +104,13 @@ func (e *Error) StatusCode() int {
 		return e.HTTPStatus
 	}
 	switch e.Code {
-	case CodeInvalidSession, CodeSessionEnded, CodeVersionUnsupported:
+	case CodeInvalidSession, CodeSessionEnded, CodeVersionUnsupported, CodeInvalidRequest, CodeInvalidCursor:
 		return http.StatusBadRequest
 	case CodeExtensionRequired, CodeInsufficientScope:
 		return http.StatusForbidden
-	case CodeVersionMismatch:
+	case CodeConversationNotFound:
+		return http.StatusNotFound
+	case CodeVersionMismatch, CodeConversationClosed, CodeRequestIDConflict, CodeDirectConversationOpen:
 		return http.StatusConflict
 	case CodeInvalidClient, CodeInvalidToken:
 		return http.StatusUnauthorized
@@ -210,6 +218,61 @@ func ExtensionRequired(extension, description string) *Error {
 		Extension:   extension,
 		Description: description,
 		HTTPStatus:  http.StatusForbidden,
+	}
+}
+
+// InvalidRequest constructs an HTTP 400 invalid_request protocol error.
+func InvalidRequest(description string) *Error {
+	return &Error{
+		Code:        CodeInvalidRequest,
+		Description: description,
+		HTTPStatus:  http.StatusBadRequest,
+	}
+}
+
+// InvalidCursor constructs an HTTP 400 invalid_cursor protocol error.
+func InvalidCursor(description string) *Error {
+	return &Error{
+		Code:        CodeInvalidCursor,
+		Description: description,
+		HTTPStatus:  http.StatusBadRequest,
+	}
+}
+
+// ConversationNotFound constructs an HTTP 404 conversation_not_found protocol error.
+func ConversationNotFound(description string) *Error {
+	return &Error{
+		Code:        CodeConversationNotFound,
+		Description: description,
+		HTTPStatus:  http.StatusNotFound,
+	}
+}
+
+// ConversationClosed constructs an HTTP 409 conversation_closed protocol error.
+func ConversationClosed(description string) *Error {
+	return &Error{
+		Code:        CodeConversationClosed,
+		Description: description,
+		HTTPStatus:  http.StatusConflict,
+	}
+}
+
+// RequestIDConflict constructs an HTTP 409 request_id_conflict protocol error.
+func RequestIDConflict(description string) *Error {
+	return &Error{
+		Code:        CodeRequestIDConflict,
+		Description: description,
+		HTTPStatus:  http.StatusConflict,
+	}
+}
+
+// DirectConversationOpen constructs an HTTP 409 direct_conversation_open protocol error.
+func DirectConversationOpen(conversationID, description string) *Error {
+	return &Error{
+		Code:           CodeDirectConversationOpen,
+		ConversationID: conversationID,
+		Description:    description,
+		HTTPStatus:     http.StatusConflict,
 	}
 }
 

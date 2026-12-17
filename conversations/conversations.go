@@ -1,0 +1,1195 @@
+// Package conversations implements Poppy 1.0 §8 Conversations: starting and
+// continuing conversations, Direct Conversations (§8.10), per-user request ID
+// idempotency & conflict detection (§8.3), ordered event logs with cursors and
+// wait long-polling (§8.5), Server-Sent Events streaming with Last-Event-ID
+// (§8.6), human handoff lifecycle (§8.9), and closing (§8.12).
+package conversations
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/smallfish06/poppy-go"
+	"github.com/smallfish06/poppy-go/session"
+)
+
+// Conversation event types defined by Poppy 1.0 §8.5, §8.7, §8.10, §8.11.
+const (
+	EventTypeMessage       = "message"
+	EventTypeState         = "state"
+	EventTypeAuthorization = "authorization"
+	EventTypeUserRequested = "user_requested"
+	EventTypeDirectOpened  = "direct_opened"
+	EventTypeDirectClosed  = "direct_closed"
+)
+
+// Message roles and author types defined by Poppy 1.0 §8.4.
+const (
+	RoleUser    = "user"
+	RoleCompany = "company"
+
+	AuthorTypeAgent = "agent"
+	AuthorTypeHuman = "human"
+)
+
+// Conversation state values defined by Poppy 1.0 §8.7 & §8.9.
+const (
+	HandoffNone    = "none"
+	HandoffPending = "pending"
+
+	ResponderAgent = "agent"
+	ResponderHuman = "human"
+)
+
+// Default limits for conversation requests and reads.
+const (
+	DefaultMaxBodyBytes = 64 * 1024
+	DefaultPageLimit    = 100
+	MaxPageLimit        = 500
+	DefaultMaxWait      = 30 * time.Second
+)
+
+var idRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,256}$`)
+var wholeSecondsRE = regexp.MustCompile(`^[0-9]+$`)
+
+// ValidID reports whether s matches Poppy §8.2's ID format (1..256 URL-safe base64 chars).
+func ValidID(s string) bool {
+	return idRE.MatchString(s)
+}
+
+// Owner identifies who owns a conversation (§8.2).
+type Owner struct {
+	ClientID  string
+	UserID    string
+	AccountID string
+}
+
+// Author identifies who authored a message (§8.4).
+type Author struct {
+	Type  string `json:"type"`
+	ID    string `json:"id,omitempty"`
+	Name  string `json:"name,omitempty"`
+	Image string `json:"image,omitempty"`
+}
+
+// Message represents a Poppy 1.0 conversation message (message.schema.json, §8.4).
+// Data, Context, and Extensions use json.RawMessage so arbitrary JSON objects
+// (including null values and empty objects) are preserved verbatim.
+type Message struct {
+	ID          string          `json:"id,omitempty"`
+	Role        string          `json:"role,omitempty"`
+	AsOfRequest string          `json:"as_of_request,omitempty"`
+	AsOfCursor  string          `json:"as_of_cursor,omitempty"`
+	Author      Author          `json:"author"`
+	Text        *string         `json:"text,omitempty"`
+	Data        json.RawMessage `json:"data,omitempty"`
+	Context     json.RawMessage `json:"context,omitempty"`
+	Extensions  json.RawMessage `json:"extensions,omitempty"`
+}
+
+// ValidateIncoming validates a Personal Agent message per message.schema.json (§8.4).
+func (m *Message) ValidateIncoming() error {
+	if m == nil {
+		return errors.New("message is required")
+	}
+	if m.Author.Type != AuthorTypeAgent && m.Author.Type != AuthorTypeHuman {
+		return fmt.Errorf("author.type must be agent or human, got %q", m.Author.Type)
+	}
+	if m.Author.Image != "" && !strings.HasPrefix(m.Author.Image, "https://") {
+		return errors.New("author.image must be an https URL")
+	}
+	if m.Author.Type == AuthorTypeHuman && (m.AsOfCursor != "" || m.AsOfRequest != "") {
+		return errors.New("human-authored message must not include as_of_cursor or as_of_request")
+	}
+	if m.AsOfRequest != "" {
+		return errors.New("user message must not include as_of_request")
+	}
+	if len(m.Data) > 0 && !isJSONObject(m.Data) {
+		return errors.New("message.data must be a JSON object")
+	}
+	if len(m.Context) > 0 && !isJSONObject(m.Context) {
+		return errors.New("message.context must be a JSON object")
+	}
+	if len(m.Extensions) > 0 && !isJSONObject(m.Extensions) {
+		return errors.New("message.extensions must be a JSON object")
+	}
+	if m.Text == nil && len(m.Data) == 0 && len(m.Context) == 0 && len(m.Extensions) == 0 {
+		return errors.New("message must include at least one of text, data, context, or extensions")
+	}
+	return nil
+}
+
+// Event represents a single recorded event in a conversation (event.schema.json, §8.5).
+type Event struct {
+	ID             string   `json:"id"`
+	Type           string   `json:"type"`
+	CreatedAt      string   `json:"created_at"`
+	Message        *Message `json:"message,omitempty"`
+	Handoff        string   `json:"handoff,omitempty"`
+	Responder      string   `json:"responder,omitempty"`
+	Closed         *bool    `json:"closed,omitempty"`
+	Error          string   `json:"error,omitempty"`
+	Scope          string   `json:"scope,omitempty"`
+	Reason         string   `json:"reason,omitempty"`
+	ConversationID string   `json:"conversation_id,omitempty"`
+}
+
+// State captures the live status fields returned in EventsResponse (§8.7).
+type State struct {
+	Working   bool   `json:"working"`
+	Handoff   string `json:"handoff"`
+	Responder string `json:"responder"`
+	Closed    bool   `json:"closed"`
+}
+
+// ConversationResponse is returned by POST endpoints without wait (conversation-response.schema.json).
+type ConversationResponse struct {
+	ConversationID string `json:"conversation_id"`
+}
+
+// EventsResponse is returned by GET {endpoint}/{id}/events (events-response.schema.json).
+type EventsResponse struct {
+	ConversationID string  `json:"conversation_id"`
+	Events         []Event `json:"events"`
+	Cursor         *string `json:"cursor"`
+	HasMore        bool    `json:"has_more"`
+	Working        bool    `json:"working"`
+	Handoff        string  `json:"handoff"`
+	Responder      string  `json:"responder"`
+	Closed         bool    `json:"closed"`
+}
+
+// StartRequest is the JSON body of POST {endpoint} (conversation-request.schema.json).
+type StartRequest struct {
+	ID                   string   `json:"id"`
+	Message              *Message `json:"message,omitempty"`
+	ParentConversationID string   `json:"parent_conversation_id,omitempty"`
+	UserRequestedEventID string   `json:"user_requested_event_id,omitempty"`
+}
+
+// MessageRequest is the JSON body of POST {endpoint}/{id}/messages (conversation-message-request.schema.json).
+type MessageRequest struct {
+	ID      string   `json:"id"`
+	Message *Message `json:"message"`
+}
+
+// ActionRequest is the JSON body of POST /handoff, /handoff/cancel, and /close.
+type ActionRequest struct {
+	ID string `json:"id"`
+}
+
+// CachedResponse stores an accepted POST's response for per-user request ID idempotency (§8.3).
+type CachedResponse struct {
+	ActionKey     string
+	CanonicalBody string
+	StatusCode    int
+	Body          []byte
+}
+
+// Store persists conversations, events, per-user request IDs, and live event notifications.
+// Implement this interface with Postgres + Redis Pub/Sub for multi-replica deployments.
+type Store interface {
+	// LookupRequestID checks whether (clientID, userID, reqID) was already accepted.
+	LookupRequestID(ctx context.Context, clientID, userID, reqID string) (*CachedResponse, bool, error)
+
+	// Start creates a new conversation (or Direct Conversation if parentID != ""), records the
+	// optional opening message event, and saves the idempotency record atomically.
+	Start(ctx context.Context, owner Owner, req StartRequest, actionKey, canonicalBody string) (convID string, cached CachedResponse, err error)
+
+	// AppendUserMessage records a follow-up user message event and saves the idempotency record.
+	AppendUserMessage(ctx context.Context, owner Owner, convID string, req MessageRequest, actionKey, canonicalBody string) (Event, CachedResponse, error)
+
+	// AppendCompanyMessage appends a company agent or human message event and wakes waiters.
+	AppendCompanyMessage(ctx context.Context, convID string, msg Message) (Event, error)
+
+	// SetWorking updates the conversation's working flag and wakes waiters.
+	SetWorking(ctx context.Context, convID string, working bool) error
+
+	// RequestHandoff transitions handoff to pending (if none), emits a state event, and records idempotency.
+	RequestHandoff(ctx context.Context, owner Owner, convID, reqID, actionKey, canonicalBody string) (CachedResponse, error)
+
+	// CancelHandoff transitions handoff to none (if pending), emits a state event if changed, and records idempotency.
+	CancelHandoff(ctx context.Context, owner Owner, convID, reqID, actionKey, canonicalBody string) (CachedResponse, error)
+
+	// Close transitions closed to true (idempotent if already closed), emits a state event if changed, and records idempotency.
+	Close(ctx context.Context, owner Owner, convID, reqID, actionKey, canonicalBody string) (CachedResponse, error)
+
+	// ReadEvents reads up to limit events strictly after cursor (or all from start if cursor == "").
+	// Returns *poppy.Error with conversation_not_found or invalid_cursor on failure.
+	ReadEvents(ctx context.Context, owner Owner, convID, cursor string, limit int) (*EventsResponse, error)
+
+	// Subscribe registers a notification channel signalled whenever events or state change on convID.
+	// The returned unsubscribe function MUST be called to avoid leaks.
+	Subscribe(convID string) (ch <-chan struct{}, unsubscribe func())
+}
+
+type memConversation struct {
+	id         string
+	owner      Owner
+	parentID   string
+	openDirect string
+	state      State
+	events     []Event
+	eventIndex map[string]int
+}
+
+// MemoryStore is a concurrency-safe in-memory Store with real-time notifications for wait & SSE.
+type MemoryStore struct {
+	Now func() time.Time
+
+	mu       sync.Mutex
+	convs    map[string]*memConversation
+	requests map[string]CachedResponse // key: clientID + \x00 + userID + \x00 + reqID
+	subs     map[string]map[chan struct{}]struct{}
+}
+
+// NewMemoryStore creates an in-memory Conversations Store.
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		Now:      time.Now,
+		convs:    make(map[string]*memConversation),
+		requests: make(map[string]CachedResponse),
+		subs:     make(map[string]map[chan struct{}]struct{}),
+	}
+}
+
+func (m *MemoryStore) nowRFC3339() string {
+	nowFn := m.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return nowFn().UTC().Format(time.RFC3339Nano)
+}
+
+func reqMapKey(clientID, userID, reqID string) string {
+	return clientID + "\x00" + userID + "\x00" + reqID
+}
+
+func (m *MemoryStore) notifyLocked(convID string) {
+	for ch := range m.subs[convID] {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (m *MemoryStore) appendEventLocked(c *memConversation, ev Event) Event {
+	if ev.ID == "" {
+		ev.ID = "evt_" + mustRandomID(12)
+	}
+	if ev.CreatedAt == "" {
+		ev.CreatedAt = m.nowRFC3339()
+	}
+	c.eventIndex[ev.ID] = len(c.events)
+	c.events = append(c.events, ev)
+	m.notifyLocked(c.id)
+	return ev
+}
+
+func (m *MemoryStore) checkOwnerLocked(c *memConversation, owner Owner) bool {
+	if c == nil || c.owner.ClientID != owner.ClientID || c.owner.UserID != owner.UserID {
+		return false
+	}
+	if c.owner.AccountID != "" && owner.AccountID != "" && c.owner.AccountID != owner.AccountID {
+		return false
+	}
+	if c.owner.AccountID == "" && owner.AccountID != "" {
+		c.owner.AccountID = owner.AccountID
+	}
+	return true
+}
+
+func (m *MemoryStore) checkIdempotencyLocked(clientID, userID, reqID, actionKey, canonicalBody string) (*CachedResponse, *poppy.Error) {
+	existing, ok := m.requests[reqMapKey(clientID, userID, reqID)]
+	if !ok {
+		return nil, nil
+	}
+	if existing.ActionKey == actionKey && existing.CanonicalBody == canonicalBody {
+		cp := existing
+		return &cp, nil
+	}
+	return nil, poppy.RequestIDConflict("request id already used with a different URL or body")
+}
+
+// LookupRequestID implements Store.LookupRequestID in memory.
+func (m *MemoryStore) LookupRequestID(_ context.Context, clientID, userID, reqID string) (*CachedResponse, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.requests[reqMapKey(clientID, userID, reqID)]
+	if !ok {
+		return nil, false, nil
+	}
+	return &c, true, nil
+}
+
+// Start implements Store.Start in memory.
+func (m *MemoryStore) Start(_ context.Context, owner Owner, req StartRequest, actionKey, canonicalBody string) (string, CachedResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if cached, conflict := m.checkIdempotencyLocked(owner.ClientID, owner.UserID, req.ID, actionKey, canonicalBody); conflict != nil {
+		return "", CachedResponse{}, conflict
+	} else if cached != nil {
+		var resp ConversationResponse
+		_ = json.Unmarshal(cached.Body, &resp)
+		return resp.ConversationID, *cached, nil
+	}
+
+	var parent *memConversation
+	if req.ParentConversationID != "" {
+		parent = m.convs[req.ParentConversationID]
+		if !m.checkOwnerLocked(parent, owner) {
+			return "", CachedResponse{}, poppy.ConversationNotFound("parent conversation not found")
+		}
+		if parent.state.Closed {
+			return "", CachedResponse{}, poppy.ConversationClosed("parent conversation is closed")
+		}
+		if parent.openDirect != "" {
+			return "", CachedResponse{}, poppy.DirectConversationOpen(parent.openDirect, "a direct conversation is already open on this parent")
+		}
+	}
+
+	convID := "cnv_" + mustRandomID(12)
+	c := &memConversation{
+		id:       convID,
+		owner:    owner,
+		parentID: req.ParentConversationID,
+		state: State{
+			Working:   false,
+			Handoff:   HandoffNone,
+			Responder: ResponderAgent,
+			Closed:    false,
+		},
+		eventIndex: make(map[string]int),
+	}
+	m.convs[convID] = c
+
+	if req.Message != nil {
+		recorded := *req.Message
+		recorded.ID = req.ID
+		recorded.Role = RoleUser
+		m.appendEventLocked(c, Event{
+			Type:    EventTypeMessage,
+			Message: &recorded,
+		})
+	}
+	if parent != nil {
+		parent.openDirect = convID
+		m.appendEventLocked(parent, Event{
+			Type:           EventTypeDirectOpened,
+			ConversationID: convID,
+		})
+	}
+
+	body, _ := json.Marshal(ConversationResponse{ConversationID: convID})
+	cached := CachedResponse{
+		ActionKey:     actionKey,
+		CanonicalBody: canonicalBody,
+		StatusCode:    http.StatusCreated,
+		Body:          body,
+	}
+	m.requests[reqMapKey(owner.ClientID, owner.UserID, req.ID)] = cached
+	return convID, cached, nil
+}
+
+// AppendUserMessage implements Store.AppendUserMessage in memory.
+func (m *MemoryStore) AppendUserMessage(_ context.Context, owner Owner, convID string, req MessageRequest, actionKey, canonicalBody string) (Event, CachedResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if cached, conflict := m.checkIdempotencyLocked(owner.ClientID, owner.UserID, req.ID, actionKey, canonicalBody); conflict != nil {
+		return Event{}, CachedResponse{}, conflict
+	} else if cached != nil {
+		return Event{}, *cached, nil
+	}
+
+	c := m.convs[convID]
+	if !m.checkOwnerLocked(c, owner) {
+		return Event{}, CachedResponse{}, poppy.ConversationNotFound("conversation not found")
+	}
+	if c.state.Closed {
+		return Event{}, CachedResponse{}, poppy.ConversationClosed("conversation is closed")
+	}
+
+	recorded := *req.Message
+	recorded.ID = req.ID
+	recorded.Role = RoleUser
+	ev := m.appendEventLocked(c, Event{
+		Type:    EventTypeMessage,
+		Message: &recorded,
+	})
+
+	body, _ := json.Marshal(ConversationResponse{ConversationID: convID})
+	cached := CachedResponse{
+		ActionKey:     actionKey,
+		CanonicalBody: canonicalBody,
+		StatusCode:    http.StatusAccepted,
+		Body:          body,
+	}
+	m.requests[reqMapKey(owner.ClientID, owner.UserID, req.ID)] = cached
+	return ev, cached, nil
+}
+
+// AppendCompanyMessage implements Store.AppendCompanyMessage in memory.
+func (m *MemoryStore) AppendCompanyMessage(_ context.Context, convID string, msg Message) (Event, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.convs[convID]
+	if !ok {
+		return Event{}, poppy.ConversationNotFound("conversation not found")
+	}
+	if msg.ID == "" {
+		msg.ID = "msg_" + mustRandomID(12)
+	}
+	msg.Role = RoleCompany
+	if msg.Author.Type == "" {
+		msg.Author.Type = AuthorTypeAgent
+	}
+	ev := m.appendEventLocked(c, Event{
+		Type:    EventTypeMessage,
+		Message: &msg,
+	})
+	return ev, nil
+}
+
+// SetWorking implements Store.SetWorking in memory.
+func (m *MemoryStore) SetWorking(_ context.Context, convID string, working bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.convs[convID]
+	if !ok {
+		return poppy.ConversationNotFound("conversation not found")
+	}
+	if c.state.Closed {
+		c.state.Working = false
+	} else {
+		c.state.Working = working
+	}
+	m.notifyLocked(convID)
+	return nil
+}
+
+// RequestHandoff implements Store.RequestHandoff in memory.
+func (m *MemoryStore) RequestHandoff(_ context.Context, owner Owner, convID, reqID, actionKey, canonicalBody string) (CachedResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if cached, conflict := m.checkIdempotencyLocked(owner.ClientID, owner.UserID, reqID, actionKey, canonicalBody); conflict != nil {
+		return CachedResponse{}, conflict
+	} else if cached != nil {
+		return *cached, nil
+	}
+
+	c := m.convs[convID]
+	if !m.checkOwnerLocked(c, owner) {
+		return CachedResponse{}, poppy.ConversationNotFound("conversation not found")
+	}
+	if c.state.Closed {
+		return CachedResponse{}, poppy.ConversationClosed("conversation is closed")
+	}
+	if c.state.Handoff != HandoffPending && c.state.Responder != ResponderHuman {
+		c.state.Handoff = HandoffPending
+		closed := c.state.Closed
+		m.appendEventLocked(c, Event{
+			Type:      EventTypeState,
+			Handoff:   c.state.Handoff,
+			Responder: c.state.Responder,
+			Closed:    &closed,
+		})
+	}
+	body, _ := json.Marshal(ConversationResponse{ConversationID: convID})
+	cached := CachedResponse{
+		ActionKey:     actionKey,
+		CanonicalBody: canonicalBody,
+		StatusCode:    http.StatusAccepted,
+		Body:          body,
+	}
+	m.requests[reqMapKey(owner.ClientID, owner.UserID, reqID)] = cached
+	return cached, nil
+}
+
+// CancelHandoff implements Store.CancelHandoff in memory.
+func (m *MemoryStore) CancelHandoff(_ context.Context, owner Owner, convID, reqID, actionKey, canonicalBody string) (CachedResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if cached, conflict := m.checkIdempotencyLocked(owner.ClientID, owner.UserID, reqID, actionKey, canonicalBody); conflict != nil {
+		return CachedResponse{}, conflict
+	} else if cached != nil {
+		return *cached, nil
+	}
+
+	c := m.convs[convID]
+	if !m.checkOwnerLocked(c, owner) {
+		return CachedResponse{}, poppy.ConversationNotFound("conversation not found")
+	}
+	if c.state.Closed {
+		return CachedResponse{}, poppy.ConversationClosed("conversation is closed")
+	}
+	if c.state.Handoff == HandoffPending {
+		c.state.Handoff = HandoffNone
+		closed := c.state.Closed
+		m.appendEventLocked(c, Event{
+			Type:      EventTypeState,
+			Handoff:   c.state.Handoff,
+			Responder: c.state.Responder,
+			Closed:    &closed,
+		})
+	}
+	body, _ := json.Marshal(ConversationResponse{ConversationID: convID})
+	cached := CachedResponse{
+		ActionKey:     actionKey,
+		CanonicalBody: canonicalBody,
+		StatusCode:    http.StatusAccepted,
+		Body:          body,
+	}
+	m.requests[reqMapKey(owner.ClientID, owner.UserID, reqID)] = cached
+	return cached, nil
+}
+
+// Close implements Store.Close in memory. Closing an already-closed conversation
+// returns 202 and emits no new state event (§8.12).
+func (m *MemoryStore) Close(_ context.Context, owner Owner, convID, reqID, actionKey, canonicalBody string) (CachedResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if cached, conflict := m.checkIdempotencyLocked(owner.ClientID, owner.UserID, reqID, actionKey, canonicalBody); conflict != nil {
+		return CachedResponse{}, conflict
+	} else if cached != nil {
+		return *cached, nil
+	}
+
+	c := m.convs[convID]
+	if !m.checkOwnerLocked(c, owner) {
+		return CachedResponse{}, poppy.ConversationNotFound("conversation not found")
+	}
+	if !c.state.Closed {
+		c.state.Closed = true
+		c.state.Working = false
+		c.state.Handoff = HandoffNone
+		closed := true
+		m.appendEventLocked(c, Event{
+			Type:      EventTypeState,
+			Handoff:   c.state.Handoff,
+			Responder: c.state.Responder,
+			Closed:    &closed,
+		})
+		if c.parentID != "" {
+			if parent, ok := m.convs[c.parentID]; ok {
+				if parent.openDirect == convID {
+					parent.openDirect = ""
+				}
+				m.appendEventLocked(parent, Event{
+					Type:           EventTypeDirectClosed,
+					ConversationID: convID,
+				})
+			}
+		}
+	}
+	body, _ := json.Marshal(ConversationResponse{ConversationID: convID})
+	cached := CachedResponse{
+		ActionKey:     actionKey,
+		CanonicalBody: canonicalBody,
+		StatusCode:    http.StatusAccepted,
+		Body:          body,
+	}
+	m.requests[reqMapKey(owner.ClientID, owner.UserID, reqID)] = cached
+	return cached, nil
+}
+
+// ReadEvents implements Store.ReadEvents in memory.
+func (m *MemoryStore) ReadEvents(_ context.Context, owner Owner, convID, cursor string, limit int) (*EventsResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	c := m.convs[convID]
+	if !m.checkOwnerLocked(c, owner) {
+		return nil, poppy.ConversationNotFound("conversation not found")
+	}
+	startIdx := 0
+	if cursor != "" {
+		idx, ok := c.eventIndex[cursor]
+		if !ok {
+			return nil, poppy.InvalidCursor("unknown cursor for this conversation")
+		}
+		startIdx = idx + 1
+	}
+	if limit <= 0 || limit > MaxPageLimit {
+		limit = DefaultPageLimit
+	}
+	remaining := c.events[startIdx:]
+	hasMore := false
+	if len(remaining) > limit {
+		remaining = remaining[:limit]
+		hasMore = true
+	}
+	out := make([]Event, len(remaining))
+	copy(out, remaining)
+
+	var respCursor *string
+	if len(out) > 0 {
+		lastID := out[len(out)-1].ID
+		respCursor = &lastID
+	} else if cursor != "" {
+		cCopy := cursor
+		respCursor = &cCopy
+	}
+	return &EventsResponse{
+		ConversationID: convID,
+		Events:         out,
+		Cursor:         respCursor,
+		HasMore:        hasMore,
+		Working:        c.state.Working,
+		Handoff:        c.state.Handoff,
+		Responder:      c.state.Responder,
+		Closed:         c.state.Closed,
+	}, nil
+}
+
+// Subscribe implements Store.Subscribe in memory.
+func (m *MemoryStore) Subscribe(convID string) (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	m.mu.Lock()
+	if m.subs[convID] == nil {
+		m.subs[convID] = make(map[chan struct{}]struct{})
+	}
+	m.subs[convID][ch] = struct{}{}
+	m.mu.Unlock()
+	return ch, func() {
+		m.mu.Lock()
+		delete(m.subs[convID], ch)
+		if len(m.subs[convID]) == 0 {
+			delete(m.subs, convID)
+		}
+		m.mu.Unlock()
+	}
+}
+
+// ReplyFunc lets a Responder append one or more company messages to a conversation.
+type ReplyFunc func(ctx context.Context, msg Message) error
+
+// Responder handles incoming user messages asynchronously (or synchronously).
+// While Responder runs, the conversation's `working` state is true; when it returns,
+// `working` is automatically set back to false.
+// IMPORTANT (§8.4): only include extension content in replies when sess.Extensions
+// declares that extension.
+type Responder func(ctx context.Context, sess *session.Result, convID string, userMsg Message, reply ReplyFunc)
+
+// AccountResolver optionally resolves a signed-in access token into an AccountID (§8.2).
+// Return an error to reject invalid tokens with 401 WWW-Authenticate: Bearer error="invalid_token".
+type AccountResolver func(ctx context.Context, sess *session.Result) (accountID string, err error)
+
+// Handler implements the Poppy 1.0 §8 Conversations HTTP API.
+type Handler struct {
+	// Verifier validates the Poppy-Session header on every conversation request (§5.3, §8.2).
+	Verifier *session.Verifier
+
+	// Store persists conversations, events, and per-user idempotency keys. Defaults to NewMemoryStore().
+	Store Store
+
+	// OnMessage is called whenever a new user message is accepted (start or follow-up).
+	// If nil, conversations accept and record messages immediately with working=false.
+	OnMessage Responder
+
+	// ResolveAccount optionally validates signed-in access tokens.
+	ResolveAccount AccountResolver
+
+	// MaxWait caps the ?wait=N query parameter duration (defaults to 30s).
+	MaxWait time.Duration
+
+	// MaxBodyBytes bounds JSON request bodies (defaults to 64 KiB).
+	MaxBodyBytes int64
+
+	// DisableSSE forces JSON responses even when Accept includes text/event-stream (§8.6).
+	DisableSSE bool
+
+	// BasePath is the mount prefix stripped before routing (e.g. "/poppy/conversations").
+	BasePath string
+}
+
+// Register mounts the conversation routes on mux at basePath (e.g. "/poppy/conversations").
+func (h *Handler) Register(mux *http.ServeMux, basePath string) {
+	clean := strings.TrimRight(basePath, "/")
+	if clean == "" {
+		clean = "/poppy/conversations"
+	}
+	h.BasePath = clean
+	mux.Handle(clean, h)
+	mux.Handle(clean+"/", h)
+}
+
+func (h *Handler) store() Store {
+	if h.Store == nil {
+		h.Store = NewMemoryStore()
+	}
+	return h.Store
+}
+
+func (h *Handler) maxWait() time.Duration {
+	if h.MaxWait > 0 {
+		return h.MaxWait
+	}
+	return DefaultMaxWait
+}
+
+func (h *Handler) maxBodyBytes() int64 {
+	if h.MaxBodyBytes > 0 {
+		return h.MaxBodyBytes
+	}
+	return DefaultMaxBodyBytes
+}
+
+// ServeHTTP dispatches Poppy 1.0 §8.2 conversation endpoints.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Step 1: Verify Session header BEFORE checking body or route details (§5.3 / session.invalid-everywhere).
+	sess, perr := h.Verifier.VerifyRequest(r)
+	if perr != nil {
+		perr.WriteJSON(w)
+		return
+	}
+
+	var accountID string
+	if sess.AccessToken != "" {
+		if h.ResolveAccount == nil {
+			poppy.WriteWWWAuthenticate(w, http.StatusUnauthorized, poppy.Challenge{
+				Scheme: "Bearer",
+				Error:  poppy.CodeInvalidToken,
+			})
+			return
+		}
+		var err error
+		accountID, err = h.ResolveAccount(r.Context(), sess)
+		if err != nil {
+			var pe *poppy.Error
+			if errors.As(err, &pe) {
+				pe.WriteJSON(w)
+				return
+			}
+			poppy.WriteWWWAuthenticate(w, http.StatusUnauthorized, poppy.Challenge{
+				Scheme: "Bearer",
+				Error:  poppy.CodeInvalidToken,
+			})
+			return
+		}
+	}
+
+	owner := Owner{
+		ClientID:  sess.ClientID,
+		UserID:    sess.UserID,
+		AccountID: accountID,
+	}
+
+	rel := r.URL.Path
+	if h.BasePath != "" && strings.HasPrefix(rel, h.BasePath) {
+		rel = strings.TrimPrefix(rel, h.BasePath)
+	}
+	rel = strings.TrimRight(rel, "/")
+
+	// POST {endpoint} -> start conversation
+	if rel == "" {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleStart(w, r, sess, owner)
+		return
+	}
+
+	// Parse /{id}/{subpath...}
+	trimmed := strings.TrimPrefix(rel, "/")
+	parts := strings.Split(trimmed, "/")
+	if len(parts) < 2 {
+		poppy.ConversationNotFound("unknown conversation route").WriteJSON(w)
+		return
+	}
+	convID := parts[0]
+	if !ValidID(convID) {
+		poppy.ConversationNotFound("invalid conversation id").WriteJSON(w)
+		return
+	}
+	action := strings.Join(parts[1:], "/")
+
+	switch {
+	case action == "events" && r.Method == http.MethodGet:
+		h.handleReadEvents(w, r, owner, convID)
+	case action == "messages" && r.Method == http.MethodPost:
+		h.handlePostMessage(w, r, sess, owner, convID)
+	case action == "handoff" && r.Method == http.MethodPost:
+		h.handleAction(w, r, owner, convID, "handoff")
+	case action == "handoff/cancel" && r.Method == http.MethodPost:
+		h.handleAction(w, r, owner, convID, "handoff/cancel")
+	case action == "close" && r.Method == http.MethodPost:
+		h.handleAction(w, r, owner, convID, "close")
+	default:
+		http.Error(w, "not found or method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (h *Handler) readBodyAndCanonical(r *http.Request) ([]byte, string, *poppy.Error) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, h.maxBodyBytes()+1))
+	if err != nil || int64(len(body)) > h.maxBodyBytes() {
+		return nil, "", poppy.InvalidRequest("request body too large or unreadable")
+	}
+	var generic any
+	if err := json.Unmarshal(body, &generic); err != nil {
+		return nil, "", poppy.InvalidRequest("request body must be valid JSON")
+	}
+	if _, isObj := generic.(map[string]any); !isObj {
+		return nil, "", poppy.InvalidRequest("request body must be a JSON object")
+	}
+	canon, err := json.Marshal(generic)
+	if err != nil {
+		return nil, "", poppy.InvalidRequest("failed to canonicalize JSON body")
+	}
+	return body, string(canon), nil
+}
+
+func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request, sess *session.Result, owner Owner) {
+	body, canon, perr := h.readBodyAndCanonical(r)
+	if perr != nil {
+		perr.WriteJSON(w)
+		return
+	}
+	var req StartRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		poppy.InvalidRequest("invalid start conversation request").WriteJSON(w)
+		return
+	}
+	if !ValidID(req.ID) {
+		poppy.InvalidRequest("id is required and must be 1..256 URL-safe base64 chars").WriteJSON(w)
+		return
+	}
+	if req.ParentConversationID != "" && !ValidID(req.ParentConversationID) {
+		poppy.InvalidRequest("invalid parent_conversation_id").WriteJSON(w)
+		return
+	}
+	if req.UserRequestedEventID != "" {
+		if !ValidID(req.UserRequestedEventID) || req.ParentConversationID == "" {
+			poppy.InvalidRequest("user_requested_event_id requires valid parent_conversation_id").WriteJSON(w)
+			return
+		}
+	} else if req.Message == nil {
+		poppy.InvalidRequest("message is required").WriteJSON(w)
+		return
+	}
+	if req.Message != nil {
+		if err := req.Message.ValidateIncoming(); err != nil {
+			poppy.InvalidRequest(err.Error()).WriteJSON(w)
+			return
+		}
+	}
+
+	// Check if this request ID was already accepted before triggering Responder.
+	_, existed, _ := h.store().LookupRequestID(r.Context(), owner.ClientID, owner.UserID, req.ID)
+	convID, cached, err := h.store().Start(r.Context(), owner, req, "POST /", canon)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if !existed && req.Message != nil && h.OnMessage != nil {
+		msgCopy := *req.Message
+		msgCopy.ID = req.ID
+		msgCopy.Role = RoleUser
+		h.dispatchResponder(sess, convID, msgCopy)
+	}
+	writeCachedResponse(w, cached)
+}
+
+func (h *Handler) handlePostMessage(w http.ResponseWriter, r *http.Request, sess *session.Result, owner Owner, convID string) {
+	body, canon, perr := h.readBodyAndCanonical(r)
+	if perr != nil {
+		perr.WriteJSON(w)
+		return
+	}
+	var req MessageRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		poppy.InvalidRequest("invalid message request").WriteJSON(w)
+		return
+	}
+	if !ValidID(req.ID) {
+		poppy.InvalidRequest("id is required and must be 1..256 URL-safe base64 chars").WriteJSON(w)
+		return
+	}
+	if err := req.Message.ValidateIncoming(); err != nil {
+		poppy.InvalidRequest(err.Error()).WriteJSON(w)
+		return
+	}
+
+	_, existed, _ := h.store().LookupRequestID(r.Context(), owner.ClientID, owner.UserID, req.ID)
+	actionKey := "POST /" + convID + "/messages"
+	_, cached, err := h.store().AppendUserMessage(r.Context(), owner, convID, req, actionKey, canon)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if !existed && h.OnMessage != nil {
+		msgCopy := *req.Message
+		msgCopy.ID = req.ID
+		msgCopy.Role = RoleUser
+		h.dispatchResponder(sess, convID, msgCopy)
+	}
+	writeCachedResponse(w, cached)
+}
+
+func (h *Handler) handleAction(w http.ResponseWriter, r *http.Request, owner Owner, convID, action string) {
+	body, canon, perr := h.readBodyAndCanonical(r)
+	if perr != nil {
+		perr.WriteJSON(w)
+		return
+	}
+	var req ActionRequest
+	if err := json.Unmarshal(body, &req); err != nil || !ValidID(req.ID) {
+		poppy.InvalidRequest("id is required and must be 1..256 URL-safe base64 chars").WriteJSON(w)
+		return
+	}
+	actionKey := "POST /" + convID + "/" + action
+	var (
+		cached CachedResponse
+		err    error
+	)
+	switch action {
+	case "handoff":
+		cached, err = h.store().RequestHandoff(r.Context(), owner, convID, req.ID, actionKey, canon)
+	case "handoff/cancel":
+		cached, err = h.store().CancelHandoff(r.Context(), owner, convID, req.ID, actionKey, canon)
+	case "close":
+		cached, err = h.store().Close(r.Context(), owner, convID, req.ID, actionKey, canon)
+	}
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeCachedResponse(w, cached)
+}
+
+func (h *Handler) dispatchResponder(sess *session.Result, convID string, userMsg Message) {
+	st := h.store()
+	_ = st.SetWorking(context.Background(), convID, true)
+	sessCopy := *sess
+	go func() {
+		ctx := context.Background()
+		defer func() { _ = st.SetWorking(ctx, convID, false) }()
+		reply := func(rctx context.Context, msg Message) error {
+			_, err := st.AppendCompanyMessage(rctx, convID, msg)
+			return err
+		}
+		h.OnMessage(ctx, &sessCopy, convID, userMsg, reply)
+	}()
+}
+
+func (h *Handler) handleReadEvents(w http.ResponseWriter, r *http.Request, owner Owner, convID string) {
+	q := r.URL.Query()
+	cursor := q.Get("cursor")
+
+	var waitDur time.Duration
+	if rawWait := q.Get("wait"); rawWait != "" {
+		if !wholeSecondsRE.MatchString(rawWait) {
+			poppy.InvalidRequest("wait must be a whole number of seconds").WriteJSON(w)
+			return
+		}
+		secs, err := strconv.Atoi(rawWait)
+		if err != nil || secs < 0 {
+			poppy.InvalidRequest("wait must be a non-negative integer").WriteJSON(w)
+			return
+		}
+		waitDur = time.Duration(secs) * time.Second
+		if waitDur > h.maxWait() {
+			waitDur = h.maxWait()
+		}
+	}
+
+	limit := DefaultPageLimit
+	if rawLimit := q.Get("limit"); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n <= 0 || n > MaxPageLimit {
+			poppy.InvalidRequest("limit must be an integer between 1 and 500").WriteJSON(w)
+			return
+		}
+		limit = n
+	}
+
+	if !h.DisableSSE && wantsSSE(r.Header.Get("Accept")) {
+		// §8.6: If both cursor and Last-Event-ID are present, Last-Event-ID wins.
+		if lastID := strings.TrimSpace(r.Header.Get("Last-Event-ID")); lastID != "" {
+			cursor = lastID
+		}
+		h.serveSSE(w, r, owner, convID, cursor)
+		return
+	}
+
+	st := h.store()
+	resp, err := st.ReadEvents(r.Context(), owner, convID, cursor, limit)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+
+	if waitDur > 0 && len(resp.Events) == 0 && !resp.Closed {
+		sub, unsub := st.Subscribe(convID)
+		defer unsub()
+		// Re-check after subscribing to avoid missed notifications.
+		resp, err = st.ReadEvents(r.Context(), owner, convID, cursor, limit)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		if len(resp.Events) == 0 && !resp.Closed {
+			timer := time.NewTimer(waitDur)
+			defer timer.Stop()
+			wasWorking := resp.Working
+		waitLoop:
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-timer.C:
+					resp, err = st.ReadEvents(r.Context(), owner, convID, cursor, limit)
+					if err != nil {
+						writeStoreError(w, err)
+						return
+					}
+					break waitLoop
+				case <-sub:
+					resp, err = st.ReadEvents(r.Context(), owner, convID, cursor, limit)
+					if err != nil {
+						writeStoreError(w, err)
+						return
+					}
+					if len(resp.Events) > 0 || resp.Closed || (wasWorking && !resp.Working) {
+						break waitLoop
+					}
+				}
+			}
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, owner Owner, convID, cursor string) {
+	st := h.store()
+	// Validate ownership and cursor BEFORE writing SSE headers.
+	initial, err := st.ReadEvents(r.Context(), owner, convID, cursor, MaxPageLimit)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(initial)
+		return
+	}
+
+	sub, unsub := st.Subscribe(convID)
+	defer unsub()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	writeEvents := func(events []Event) string {
+		last := cursor
+		for _, ev := range events {
+			b, err := json.Marshal(ev)
+			if err != nil {
+				continue
+			}
+			_, _ = fmt.Fprintf(w, "id: %s\ndata: %s\n\n", ev.ID, b)
+			last = ev.ID
+		}
+		flusher.Flush()
+		return last
+	}
+
+	cursor = writeEvents(initial.Events)
+	if initial.Closed {
+		return
+	}
+
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-heartbeat.C:
+			_, _ = io.WriteString(w, ": keep-alive\n\n")
+			flusher.Flush()
+		case <-sub:
+			next, err := st.ReadEvents(r.Context(), owner, convID, cursor, MaxPageLimit)
+			if err != nil {
+				return
+			}
+			if len(next.Events) > 0 {
+				cursor = writeEvents(next.Events)
+			}
+			if next.Closed {
+				return
+			}
+		}
+	}
+}
+
+func wantsSSE(accept string) bool {
+	for _, part := range strings.Split(accept, ",") {
+		media := strings.TrimSpace(strings.Split(part, ";")[0])
+		if strings.EqualFold(media, "text/event-stream") {
+			return true
+		}
+	}
+	return false
+}
+
+func writeCachedResponse(w http.ResponseWriter, cached CachedResponse) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(cached.StatusCode)
+	_, _ = w.Write(cached.Body)
+}
+
+func writeStoreError(w http.ResponseWriter, err error) {
+	var pe *poppy.Error
+	if errors.As(err, &pe) {
+		pe.WriteJSON(w)
+		return
+	}
+	http.Error(w, "internal server error", http.StatusInternalServerError)
+}
+
+func isJSONObject(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
+		return false
+	}
+	var m map[string]json.RawMessage
+	return json.Unmarshal(raw, &m) == nil && m != nil
+}
+
+func mustRandomID(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
