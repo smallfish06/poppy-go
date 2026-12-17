@@ -231,6 +231,14 @@ var ErrAccountRequired = errors.New("conversation uses the User's account; reque
 // the stored response if actionKey and canonicalBody match, and otherwise
 // *poppy.Error request_id_conflict. A stored response is returned even if the
 // conversation has closed since.
+//
+// canonicalBody is the request body with members sorted by name, no insignificant
+// whitespace and numbers exactly as written; compare it byte for byte. Its format may
+// change between versions of this package: before v0.3.0, numbers were decoded as
+// float64, so 1.0 was stored as 1, 1e2 as 100, and integers above 2^53 were rounded.
+// So, in a Store shared by servers running different versions (e.g. during a rolling
+// upgrade), a retry handled by another version than the original request can get
+// request_id_conflict.
 type Store interface {
 	// LookupRequestID checks whether (clientID, userID, reqID) was already accepted.
 	// Handler does not use it to decide whether to run OnMessage (see the created
@@ -823,7 +831,9 @@ type ReplyFunc func(ctx context.Context, msg Message) error
 
 // Responder handles incoming user messages asynchronously (or synchronously).
 // While Responder runs, the conversation's `working` state is true; when it returns,
-// `working` is automatically set back to false. ctx is cancelled by Handler.Shutdown.
+// `working` is automatically set back to false, or, when several Responders run on the
+// conversation at once, when the last of them returns (see Handler.OnMessage). ctx is
+// cancelled by Handler.Shutdown.
 // IMPORTANT (§8.4): only include extension content in replies when sess.Extensions
 // declares that extension.
 type Responder func(ctx context.Context, sess *session.Result, convID string, userMsg Message, reply ReplyFunc)
@@ -844,6 +854,11 @@ type Handler struct {
 
 	// OnMessage is called whenever a new user message is accepted (start or follow-up).
 	// If nil, conversations accept and record messages immediately with working=false.
+	//
+	// The Handler counts the Responders running on each conversation and clears working
+	// when the last one returns. The count is per Handler, i.e. per process: when several
+	// replicas share a Store, a Responder returning on one replica can clear working while
+	// another replica's Responder on the same conversation still runs.
 	OnMessage Responder
 
 	// OnResponderPanic is optionally called when OnMessage panics inside its background
