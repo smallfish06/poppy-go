@@ -1239,12 +1239,21 @@ func errInvalidJSON() *poppy.Error { return poppy.InvalidRequest("request body m
 
 // readCanonicalValue reads the next JSON value from dec, which uses UseNumber, as
 // map[string]any, []any, string, json.Number, bool or nil. It refuses an object that
-// repeats a member name. dec.Token checks the syntax and, as json.Unmarshal does, the
-// nesting depth.
+// repeats a member name, and a number out of float64 range. dec.Token checks the
+// syntax and, as json.Unmarshal does, the nesting depth.
 func readCanonicalValue(dec *json.Decoder) (any, *poppy.Error) {
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, errInvalidJSON()
+	}
+	if n, isNumber := tok.(json.Number); isNumber {
+		// A number out of float64 range was invalid_request while bodies were decoded with
+		// float64 numbers, and stored it would make the events undecodable for readers
+		// that use float64. The canonical form still keeps the exact text.
+		if _, err := strconv.ParseFloat(n.String(), 64); errors.Is(err, strconv.ErrRange) {
+			return nil, errInvalidJSON()
+		}
+		return n, nil
 	}
 	delim, isDelim := tok.(json.Delim)
 	if !isDelim {

@@ -1,6 +1,7 @@
 package conversations_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -56,6 +57,36 @@ func TestRequestBodyRejectsAmbiguousNames(t *testing.T) {
 	}
 }
 
+// A number out of float64 range is invalid_request, as when bodies were decoded with
+// float64 numbers: stored, it would make the conversation's events undecodable for
+// readers that use float64. A number that rounds to zero is accepted, as before.
+func TestRequestBodyRejectsNumbersOutOfRange(t *testing.T) {
+	ag, v := newRegressionAgent(t)
+	h := &conversations.Handler{Verifier: v, Store: conversations.NewMemoryStore()}
+	mux := http.NewServeMux()
+	h.Register(mux, "/poppy/conversations")
+	sess, _ := ag.NewSession(regressionAudience, "usr_range")
+	withData := func(id, data string) string {
+		return `{"id":"` + id + `","message":{"author":{"type":"agent"},"data":` + data + `}}`
+	}
+
+	rec := serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations", withData("e1", `{"x":1e400}`), ""))
+	requireStatus(t, rec, http.StatusBadRequest)
+	requireCode(t, rec, poppy.CodeInvalidRequest)
+	convID := conversationID(t, requireStatus(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations", startBody("e2"), "")), http.StatusCreated))
+	base := "/poppy/conversations/" + convID
+	rec = serve(mux, signed(t, sess, http.MethodPost, base+"/messages", withData("e3", `{"x":[-1e400]}`), ""))
+	requireStatus(t, rec, http.StatusBadRequest)
+	requireCode(t, rec, poppy.CodeInvalidRequest)
+	requireStatus(t, serve(mux, signed(t, sess, http.MethodPost, base+"/messages", withData("e4", `{"x":1e-400}`), "")), http.StatusAccepted)
+
+	rec = requireStatus(t, serve(mux, signed(t, sess, http.MethodGet, base+"/events", "", "")), http.StatusOK)
+	var events struct{ Events []any }
+	if err := json.Unmarshal(rec.Body.Bytes(), &events); err != nil || len(events.Events) != 2 {
+		t.Fatalf("events = %d, %v; want the opening message and e4, decodable with float64 numbers", len(events.Events), err)
+	}
+}
+
 func TestCanonicalJSONObject(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{ // want "" means invalid_request
 		{`{"b":1,"a":[1.0,2,1e2]}`, `{"a":[1.0,2,1e2],"b":1}`},
@@ -94,6 +125,11 @@ func TestCanonicalJSONObject(t *testing.T) {
 		{`{"Message":{"author":{"type":"a","tYpe":"b"}}}`, ""},
 		{"{\"message\":{\"author\":{\"\u212aind\":\"a\",\"kind\":\"b\"}}}", ""}, // Kelvin sign folds to k
 		{`{"message":{"data":{"X":1,"x":2}},"other":{"A":1,"a":2}}`, `{"message":{"data":{"X":1,"x":2}},"other":{"A":1,"a":2}}`},
+		// Numbers out of float64 range; numbers that round to zero are kept as written.
+		{`{"a":1e400}`, ""},
+		{`{"a":[-1e400]}`, ""},
+		{`{"a":{"b":1.8e308}}`, ""},
+		{`{"a":1e-400,"b":1.7e308,"c":-4.9e-324}`, `{"a":1e-400,"b":1.7e308,"c":-4.9e-324}`},
 	} {
 		got, perr := conversations.CanonicalJSONObject([]byte(tc.in))
 		switch {
