@@ -1082,11 +1082,12 @@ func (h *Handler) handleReadEvents(w http.ResponseWriter, r *http.Request, owner
 			return
 		}
 		maxWait := h.maxWait()
-		if secs == 0 {
+		switch {
+		case secs == 0:
 			waitDur = 0
-		} else if int64(secs) > int64(maxWait/time.Second) {
+		case int64(secs) > int64(maxWait/time.Second):
 			waitDur = maxWait
-		} else {
+		default:
 			waitDur = min(time.Duration(secs)*time.Second, maxWait)
 		}
 	}
