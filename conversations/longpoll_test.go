@@ -17,8 +17,9 @@ import (
 )
 
 // A waiting long poll (?wait) stops, as an open event stream does, when its Session
-// ends, its delegation expires or its access token is revoked: an event recorded
-// afterwards is not delivered to it, and it is answered at once, without new events.
+// ends, its delegation expires, its access token is revoked or AllowClient refuses the
+// Personal Agent: an event recorded afterwards is not delivered to it, and it is
+// answered at once, without new events.
 func TestLongPollReChecksSession(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -56,6 +57,16 @@ func TestLongPollReChecksSession(t *testing.T) {
 				return "acct_" + sess.AccessToken, nil
 			}
 			return "tokA", func(*testing.T, *agent.Session) { revoked.Store(true) }
+		}},
+		{"client no longer allowed", func(_ *conversations.Handler, v *session.Verifier) (string, func(*testing.T, *agent.Session)) {
+			var denied atomic.Bool
+			v.AllowClient = func(context.Context, string) error {
+				if denied.Load() {
+					return errors.New("client blocked")
+				}
+				return nil
+			}
+			return "", func(*testing.T, *agent.Session) { denied.Store(true) }
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
