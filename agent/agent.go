@@ -75,6 +75,8 @@ func (c *DiscoveredCompany) SignInEnabled() bool {
 type DiscoverOption func(*DiscoveryClient)
 
 // WithHTTPClient supplies a custom *http.Client transport/timeout for DiscoveryClient.
+// When c.Transport is non-nil it replaces identity.NewSafeTransport, so
+// WithAllowPrivateIPs has no effect and the caller owns any SSRF / proxy protections.
 func WithHTTPClient(c *http.Client) DiscoverOption {
 	return func(d *DiscoveryClient) {
 		if c != nil {

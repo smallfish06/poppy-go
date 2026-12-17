@@ -133,8 +133,9 @@ type Fetcher interface {
 type FetcherOption func(*HTTPFetcher)
 
 // WithHTTPClient supplies a custom *http.Client for fetching CIMD and JWKS documents.
-// Note: when supplying a custom client, Redirect checking is still enforced per request
-// unless overridden by cloning the client's transport.
+// When c.Transport is non-nil it replaces NewSafeTransport, so WithAllowPrivateIPs has
+// no effect and the caller owns any SSRF / proxy protections. Redirect checking is
+// still enforced per request.
 func WithHTTPClient(c *http.Client) FetcherOption {
 	return func(f *HTTPFetcher) {
 		if c != nil {
@@ -665,7 +666,10 @@ type ReplayStore interface {
 }
 
 // NoopReplayStore is a ReplayStore that disables replay tracking. Pass it to a
-// verifier's Replay field to explicitly opt out of default in-memory replay protection.
+// verifier's Replay field to explicitly opt out of default in-memory replay protection
+// (for example, on Session endpoints where HTTP clients may transparently retry an
+// idempotent request with the same Session JWT on a reused connection; §5.3 makes
+// Session jti replay rejection optional).
 var NoopReplayStore ReplayStore = noopReplayStore{}
 
 type noopReplayStore struct{}

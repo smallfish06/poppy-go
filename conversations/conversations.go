@@ -394,9 +394,21 @@ func (m *MemoryStore) pruneLocked(now time.Time) int {
 	return removed
 }
 
+func (m *MemoryStore) pruneInterval() time.Duration {
+	ret := m.retention()
+	if ret <= 0 {
+		return 0
+	}
+	return min(max(time.Minute, ret/4), 24*time.Hour)
+}
+
 func (m *MemoryStore) maybePruneLocked(now time.Time) {
+	interval := m.pruneInterval()
+	if interval <= 0 {
+		return
+	}
 	if len(m.convs) > max(4096, 2*m.prunedConvs) || len(m.requests) > max(16384, 2*m.prunedRequests) ||
-		(!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
+		(!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= interval) {
 		m.pruneLocked(now)
 	} else if m.lastPrune.IsZero() {
 		m.lastPrune = now

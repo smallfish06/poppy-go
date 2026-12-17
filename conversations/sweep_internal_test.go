@@ -53,3 +53,45 @@ func TestMemoryStoreSweepsAreAmortized(t *testing.T) {
 		t.Fatalf("prunes visited %d entries for %d stored; want at most %d", visited, stored, 2*stored)
 	}
 }
+
+func TestMemoryStorePeriodicPruneScalesWithRetention(t *testing.T) {
+	cur := time.Unix(1790900000, 0)
+	m := NewMemoryStore() // DefaultRetention = 30d -> periodic interval capped at 24h
+	m.Now = func() time.Time { return cur }
+
+	owner := Owner{ClientID: "https://agent.example/agent.json", UserID: "usr_periodic"}
+	msg := &Message{Author: Author{Type: AuthorTypeAgent}, Text: new("hi")}
+	if _, _, _, err := m.Start(t.Context(), owner, StartRequest{ID: "p1", Message: msg}, "POST /", `{"id":"p1"}`); err != nil {
+		t.Fatal(err)
+	}
+	firstPrune := m.lastPrune
+
+	// Advancing by 1 hour must not trigger a periodic scan for 30-day conversations.
+	cur = cur.Add(time.Hour)
+	if _, _, _, err := m.Start(t.Context(), owner, StartRequest{ID: "p2", Message: msg}, "POST /", `{"id":"p2"}`); err != nil {
+		t.Fatal(err)
+	}
+	if !m.lastPrune.Equal(firstPrune) {
+		t.Fatalf("periodic prune ran after 1h for 30d retention: lastPrune %v -> %v", firstPrune, m.lastPrune)
+	}
+
+	// Advancing past 24h triggers the periodic prune.
+	cur = cur.Add(24 * time.Hour)
+	if _, _, _, err := m.Start(t.Context(), owner, StartRequest{ID: "p3", Message: msg}, "POST /", `{"id":"p3"}`); err != nil {
+		t.Fatal(err)
+	}
+	if !m.lastPrune.Equal(cur) {
+		t.Fatalf("periodic prune did not run after 24h: lastPrune=%v, now=%v", m.lastPrune, cur)
+	}
+
+	// Negative retention disables periodic pruning completely.
+	disabled := NewMemoryStore()
+	disabled.Retention = -1
+	disabled.Now = func() time.Time { return cur }
+	if _, _, _, err := disabled.Start(t.Context(), owner, StartRequest{ID: "d1", Message: msg}, "POST /", `{"id":"d1"}`); err != nil {
+		t.Fatal(err)
+	}
+	if !disabled.lastPrune.IsZero() {
+		t.Fatalf("negative retention should skip periodic prune tracking, got lastPrune=%v", disabled.lastPrune)
+	}
+}
