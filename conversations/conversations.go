@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/smallfish06/poppy-go"
 	"github.com/smallfish06/poppy-go/session"
@@ -1193,23 +1194,146 @@ func (h *Handler) readBodyAndCanonical(r *http.Request) ([]byte, string, *poppy.
 	if err != nil || int64(len(body)) > h.maxBodyBytes() {
 		return nil, "", poppy.InvalidRequest("request body too large or unreadable")
 	}
+	canon, perr := canonicalJSONObject(body)
+	if perr != nil {
+		return nil, "", perr
+	}
+	return body, canon, nil
+}
+
+// canonicalJSONObject re-encodes body, which must be a single JSON object, with sorted
+// member names and no insignificant whitespace, keeping numbers as written, so that a
+// retried request compares equal to the original (§8.3).
+//
+// Bodies that compare equal must also decode to the same request, so a body is
+// invalid_request when that is not certain: when an object repeats a member name
+// (encoding/json keeps the last value, or merges both into a struct field, while the
+// canonical form keeps one), or when the request object, its message or the message's
+// author has member names that differ only in case (encoding/json matches field names
+// case-insensitively and the last one wins, while the canonical form keeps both).
+func canonicalJSONObject(body []byte) (string, *poppy.Error) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
-	var generic any
-	if err := dec.Decode(&generic); err != nil {
-		return nil, "", poppy.InvalidRequest("request body must be valid JSON")
+	generic, perr := readCanonicalValue(dec)
+	if perr != nil {
+		return "", perr
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return nil, "", poppy.InvalidRequest("request body must be a single JSON object")
+		return "", poppy.InvalidRequest("request body must be a single JSON object")
 	}
-	if _, isObj := generic.(map[string]any); !isObj {
-		return nil, "", poppy.InvalidRequest("request body must be a JSON object")
+	obj, isObj := generic.(map[string]any)
+	if !isObj {
+		return "", poppy.InvalidRequest("request body must be a JSON object")
 	}
-	canon, err := json.Marshal(generic)
+	if perr := checkRequestNames(obj); perr != nil {
+		return "", perr
+	}
+	canon, err := json.Marshal(obj)
 	if err != nil {
-		return nil, "", poppy.InvalidRequest("failed to canonicalize JSON body")
+		return "", poppy.InvalidRequest("failed to canonicalize JSON body")
 	}
-	return body, string(canon), nil
+	return string(canon), nil
+}
+
+func errInvalidJSON() *poppy.Error { return poppy.InvalidRequest("request body must be valid JSON") }
+
+// readCanonicalValue reads the next JSON value from dec, which uses UseNumber, as
+// map[string]any, []any, string, json.Number, bool or nil. It refuses an object that
+// repeats a member name. dec.Token checks the syntax and, as json.Unmarshal does, the
+// nesting depth.
+func readCanonicalValue(dec *json.Decoder) (any, *poppy.Error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, errInvalidJSON()
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return tok, nil
+	}
+	switch delim {
+	case '[':
+		arr := []any{}
+		for dec.More() {
+			v, perr := readCanonicalValue(dec)
+			if perr != nil {
+				return nil, perr
+			}
+			arr = append(arr, v)
+		}
+		if _, err := dec.Token(); err != nil { // ']'
+			return nil, errInvalidJSON()
+		}
+		return arr, nil
+	case '{':
+		obj := map[string]any{}
+		for dec.More() {
+			tok, err := dec.Token()
+			name, isName := tok.(string)
+			if err != nil || !isName {
+				return nil, errInvalidJSON()
+			}
+			if _, dup := obj[name]; dup {
+				return nil, poppy.InvalidRequest("request body must not repeat a member name")
+			}
+			v, perr := readCanonicalValue(dec)
+			if perr != nil {
+				return nil, perr
+			}
+			obj[name] = v
+		}
+		if _, err := dec.Token(); err != nil { // '}'
+			return nil, errInvalidJSON()
+		}
+		return obj, nil
+	}
+	return nil, errInvalidJSON() // Token reports a misplaced ']' or '}' as an error
+}
+
+// checkRequestNames refuses member names that differ only in case in the objects that
+// Handler decodes into structs: the request body, its "message" member (StartRequest,
+// MessageRequest) and the message's "author". Elsewhere, e.g. in data, context and
+// extensions, which Handler keeps as raw JSON, names may differ only in case.
+func checkRequestNames(body map[string]any) *poppy.Error {
+	obj := body
+	for _, member := range []string{"message", "author", ""} {
+		folded := make(map[string]bool, len(obj))
+		var next any
+		for name, v := range obj {
+			f := foldName(name)
+			if folded[f] {
+				return poppy.InvalidRequest("request body must not have member names that differ only in case")
+			}
+			folded[f] = true
+			if member != "" && f == foldName(member) {
+				next = v
+			}
+		}
+		var isObj bool
+		if obj, isObj = next.(map[string]any); !isObj {
+			return nil
+		}
+	}
+	return nil
+}
+
+// foldName folds name as encoding/json does to match it to a struct field: two names
+// fold equal exactly when strings.EqualFold reports them equal.
+func foldName(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range name {
+		// The smallest rune in r's case folding orbit.
+		for {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				r = next
+				break
+			}
+			r = next
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request, sess *session.Result, owner Owner) {
