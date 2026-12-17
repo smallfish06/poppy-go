@@ -7,6 +7,8 @@ package identity
 import (
 	"context"
 	"crypto"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -596,6 +598,10 @@ func (s *StaticFetcher) FetchKey(_ context.Context, clientID, kid string) (crypt
 
 // ReplayStore records seen JWT IDs (jti) until expiration to prevent replay attacks.
 // Implement this interface with Redis/Valkey for multi-replica deployments.
+//
+// Both namespace and jti come from the client: the namespace carries its client_id
+// (or DPoP key thumbprint), and the jti may be as long as the token allows. Storing a
+// fixed-size digest of the pair, as MemoryReplayStore does, keeps every entry small.
 type ReplayStore interface {
 	// CheckAndRemember atomically checks whether (namespace, jti) was already seen.
 	// If unseen, it records the entry for ttl and returns (false, nil).
@@ -614,11 +620,12 @@ func (noopReplayStore) CheckAndRemember(context.Context, string, string, time.Du
 }
 
 // MemoryReplayStore is a concurrency-safe in-memory ReplayStore with periodic and threshold-based expiry pruning.
+// It keys entries by a SHA-256 digest of (namespace, jti), so each takes the same memory whatever their length.
 type MemoryReplayStore struct {
 	Now func() time.Time
 
 	mu        sync.Mutex
-	entries   map[string]time.Time
+	entries   map[[sha256.Size]byte]time.Time
 	lastPrune time.Time
 }
 
@@ -626,8 +633,20 @@ type MemoryReplayStore struct {
 func NewMemoryReplayStore() *MemoryReplayStore {
 	return &MemoryReplayStore{
 		Now:     time.Now,
-		entries: make(map[string]time.Time),
+		entries: make(map[[sha256.Size]byte]time.Time),
 	}
+}
+
+// replayKey digests (namespace, jti) with the namespace's length first, so that no
+// two pairs share a key (as "a\x00"+"bc" and "a"+"\x00bc" would if simply joined).
+func replayKey(namespace, jti string) [sha256.Size]byte {
+	h := sha256.New()
+	_, _ = h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(namespace))))
+	_, _ = h.Write([]byte(namespace))
+	_, _ = h.Write([]byte(jti))
+	var key [sha256.Size]byte
+	h.Sum(key[:0])
+	return key
 }
 
 func (m *MemoryReplayStore) nowTime() time.Time {
@@ -660,7 +679,7 @@ func (m *MemoryReplayStore) Prune() int {
 // CheckAndRemember implements ReplayStore in memory with periodic and threshold-based expiry pruning.
 func (m *MemoryReplayStore) CheckAndRemember(_ context.Context, namespace, jti string, ttl time.Duration) (bool, error) {
 	now := m.nowTime()
-	key := namespace + "\x00" + jti
+	key := replayKey(namespace, jti)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if len(m.entries) > 4096 || (!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
