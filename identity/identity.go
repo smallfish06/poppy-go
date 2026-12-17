@@ -192,8 +192,15 @@ type cachedJWKS struct {
 	expiresAt time.Time
 }
 
+// maxCacheEntries bounds each of HTTPFetcher's CIMD and JWKS caches. Both are
+// keyed by URLs the Personal Agent chooses, so without a bound any host serving
+// valid CIMDs could grow them without limit.
+const maxCacheEntries = 1024
+
 // HTTPFetcher resolves and caches Personal Agent CIMD documents and JWKS key sets
 // with SSRF-safe public-IP dialing and strict HTTPS/redirect rules (Poppy §3, §4.1).
+// Each cache holds at most 1024 documents: storing one into a cache full of
+// unexpired documents evicts an arbitrary one.
 type HTTPFetcher struct {
 	transport          http.RoundTripper
 	timeout            time.Duration
@@ -407,13 +414,16 @@ func (f *HTTPFetcher) FetchMetadata(ctx context.Context, clientID string) (*Clie
 	}
 	if f.cacheTTL > 0 {
 		f.mu.Lock()
-		if len(f.metaCache) >= 1024 || now.Sub(f.lastMetaPrune) >= f.cacheTTL {
+		if len(f.metaCache) >= maxCacheEntries || now.Sub(f.lastMetaPrune) >= f.cacheTTL {
 			for k, e := range f.metaCache {
 				if !now.Before(e.expiresAt) {
 					delete(f.metaCache, k)
 				}
 			}
 			f.lastMetaPrune = now
+		}
+		if _, cached := f.metaCache[clientID]; !cached && len(f.metaCache) >= maxCacheEntries {
+			evictOne(f.metaCache)
 		}
 		f.metaCache[clientID] = cachedMetadata{meta: &meta, expiresAt: now.Add(f.cacheTTL)}
 		f.mu.Unlock()
@@ -498,13 +508,16 @@ func (f *HTTPFetcher) lookupJWKSKey(ctx context.Context, jwksURI, kid string, fo
 	}
 	if f.cacheTTL > 0 {
 		f.mu.Lock()
-		if len(f.jwksCache) >= 1024 || now.Sub(f.lastJWKSPrune) >= f.cacheTTL {
+		if len(f.jwksCache) >= maxCacheEntries || now.Sub(f.lastJWKSPrune) >= f.cacheTTL {
 			for k, e := range f.jwksCache {
 				if !now.Before(e.expiresAt) {
 					delete(f.jwksCache, k)
 				}
 			}
 			f.lastJWKSPrune = now
+		}
+		if _, cached := f.jwksCache[jwksURI]; !cached && len(f.jwksCache) >= maxCacheEntries {
+			evictOne(f.jwksCache)
 		}
 		f.jwksCache[jwksURI] = cachedJWKS{
 			keys:      keys,
@@ -517,6 +530,14 @@ func (f *HTTPFetcher) lookupJWKSKey(ctx context.Context, jwksURI, kid string, fo
 		return k, nil
 	}
 	return nil, fmt.Errorf("kid %q not found in JWKS", kid)
+}
+
+// evictOne deletes an arbitrary entry from cache, which is full of unexpired entries.
+func evictOne[V any](cache map[string]V) {
+	for k := range cache {
+		delete(cache, k)
+		return
+	}
 }
 
 func (f *HTTPFetcher) doGet(ctx context.Context, client *http.Client, target string) ([]byte, error) {
