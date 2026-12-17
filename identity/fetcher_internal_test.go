@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -84,5 +85,55 @@ func TestHTTPFetcherCachesAreBounded(t *testing.T) {
 	}
 	if got := served.Load() - before; got != 0 {
 		t.Fatalf("FetchKey for the latest agent fetched %d documents; want them cached", got)
+	}
+}
+
+// A kid that the JWKS lists, but only with keys the fetcher cannot use, is
+// reported as unusable with the reason, not as missing, both when the JWKS is
+// fetched and when it comes from the cache; a kid that also has a usable key
+// resolves to it.
+func TestHTTPFetcherReportsUnusableKid(t *testing.T) {
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usable, err := jws.FromPublicKey(&ecKey.PublicKey, "both")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encTwin := usable // listed before the usable key with the same kid
+	encTwin.Use = "enc"
+	encKey := encTwin
+	encKey.Kid = "enc"
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p384Bytes, err := p384.PublicKey.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b64 := base64.RawURLEncoding.EncodeToString
+	p384Key := JWK{Kty: "EC", Crv: "P-384", Kid: "p384", X: b64(p384Bytes[1:49]), Y: b64(p384Bytes[49:])}
+	client, _ := agentHost(t, encKey, p384Key, encTwin, usable)
+
+	const clientID = "https://agent.example/agent.json"
+	for kid, want := range map[string]string{
+		"enc":     `kid "enc" is in JWKS but unusable: unsupported JWK use "enc"`,
+		"p384":    `kid "p384" is in JWKS but unusable: unsupported EC curve "P-384"`,
+		"missing": `kid "missing" not found in JWKS`,
+	} {
+		f := NewHTTPFetcher(WithHTTPClient(client))
+		for _, path := range []string{"fetched", "cached"} {
+			if _, _, err := f.FetchKey(t.Context(), clientID, kid); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("kid %q, %s JWKS: err = %v; want it to contain %q", kid, path, err, want)
+			}
+		}
+	}
+	f := NewHTTPFetcher(WithHTTPClient(client))
+	for _, path := range []string{"fetched", "cached"} {
+		if pub, _, err := f.FetchKey(t.Context(), clientID, "both"); err != nil || pub == nil {
+			t.Errorf("kid with an unusable and a usable key, %s JWKS: (%v, %v); want the usable key", path, pub, err)
+		}
 	}
 }

@@ -190,6 +190,9 @@ type cachedJWKS struct {
 	keys      map[string]crypto.PublicKey
 	fetchedAt time.Time
 	expiresAt time.Time
+	// unusable maps a kid whose JWK was skipped to the reason, so that a lookup of
+	// a kid with no usable key can say why rather than "not found".
+	unusable map[string]error
 }
 
 // maxCacheEntries bounds each of HTTPFetcher's CIMD and JWKS caches. Both are
@@ -463,13 +466,13 @@ func (f *HTTPFetcher) lookupJWKSKey(ctx context.Context, jwksURI, kid string, fo
 		if k, found := entry.keys[kid]; found {
 			return k, nil
 		}
-		return nil, fmt.Errorf("kid %q not found in JWKS", kid)
+		return nil, kidNotFoundError(kid, entry.unusable, "")
 	}
 	if ok && forceRefresh && now.Sub(entry.fetchedAt) < f.minRefreshInterval {
 		if k, found := entry.keys[kid]; found {
 			return k, nil
 		}
-		return nil, fmt.Errorf("kid %q not found in JWKS (refresh throttled)", kid)
+		return nil, kidNotFoundError(kid, entry.unusable, " (refresh throttled)")
 	}
 
 	client := &http.Client{
@@ -494,6 +497,7 @@ func (f *HTTPFetcher) lookupJWKSKey(ctx context.Context, jwksURI, kid string, fo
 		return nil, fmt.Errorf("decode JWKS %q: %w", jwksURI, err)
 	}
 	keys := make(map[string]crypto.PublicKey, len(set.Keys))
+	var unusable map[string]error
 	for i := range set.Keys {
 		jwk := &set.Keys[i]
 		if jwk.Kid == "" {
@@ -501,7 +505,14 @@ func (f *HTTPFetcher) lookupJWKSKey(ctx context.Context, jwksURI, kid string, fo
 		}
 		pub, err := jwk.PublicKey()
 		if err != nil {
-			// Skip unsupported or non-signing keys (e.g. encryption keys) safely.
+			// Skip unsupported or non-signing keys (e.g. encryption keys) safely,
+			// keeping the first reason per kid for the error if that kid is looked up.
+			if _, seen := unusable[jwk.Kid]; !seen {
+				if unusable == nil {
+					unusable = make(map[string]error)
+				}
+				unusable[jwk.Kid] = err
+			}
 			continue
 		}
 		keys[jwk.Kid] = pub
@@ -523,13 +534,25 @@ func (f *HTTPFetcher) lookupJWKSKey(ctx context.Context, jwksURI, kid string, fo
 			keys:      keys,
 			fetchedAt: now,
 			expiresAt: now.Add(f.cacheTTL),
+			unusable:  unusable,
 		}
 		f.mu.Unlock()
 	}
 	if k, found := keys[kid]; found {
 		return k, nil
 	}
-	return nil, fmt.Errorf("kid %q not found in JWKS", kid)
+	return nil, kidNotFoundError(kid, unusable, "")
+}
+
+// kidNotFoundError reports that a JWKS has no usable key for kid. If the JWKS
+// lists kid but its key was skipped (for example an encryption key, an RSA key
+// under 2048 bits, or a curve other than P-256), the error says so and wraps the
+// reason, rather than claiming the kid is missing.
+func kidNotFoundError(kid string, unusable map[string]error, note string) error {
+	if reason, ok := unusable[kid]; ok {
+		return fmt.Errorf("kid %q is in JWKS but unusable%s: %w", kid, note, reason)
+	}
+	return fmt.Errorf("kid %q not found in JWKS%s", kid, note)
 }
 
 // evictOne deletes an arbitrary entry from cache, which is full of unexpired entries.
