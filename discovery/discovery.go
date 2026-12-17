@@ -17,23 +17,27 @@ import (
 	"github.com/smallfish06/poppy-go"
 )
 
-const (
-	// DefaultMaxAge is the default Cache-Control max-age for discovery documents.
-	DefaultMaxAge = 5 * time.Minute
+// DefaultMaxAge is the default Cache-Control max-age for discovery documents.
+const DefaultMaxAge = 5 * time.Minute
 
-	// Standard API types defined by Poppy 1.0 §7.
+// Standard API types defined by Poppy 1.0 §7.
+const (
 	APITypeOpenAPI = "openapi"
 	APITypeMCP     = "mcp"
+)
 
-	// Standard Company Agent protocol type defined by Poppy 1.0 §8.
-	AgentProtocolPoppy = "poppy"
+// AgentProtocolPoppy is the standard Company Agent protocol type defined by Poppy 1.0 §8.
+const AgentProtocolPoppy = "poppy"
 
-	// Scope hint change levels (Poppy 1.0 §3.1, §4.7).
+// Scope hint change levels defined by Poppy 1.0 §3.1 and §4.7.
+const (
 	ChangesNone         = "none"
 	ChangesReversible   = "reversible"
 	ChangesIrreversible = "irreversible"
+)
 
-	// Standard OAuth grant types referenced by Poppy 1.0 §3.2 & §4.
+// Standard OAuth grant types referenced by Poppy 1.0 §3.2 and §4.
+const (
 	GrantAuthorizationCode = "authorization_code"
 	GrantRefreshToken      = "refresh_token"
 	GrantDeviceCode        = "urn:ietf:params:oauth:grant-type:device_code"

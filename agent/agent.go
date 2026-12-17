@@ -397,7 +397,7 @@ func New(cfg Config) (*Agent, error) {
 		LogoURI:                 cfg.LogoURI,
 		JWKSURI:                 cfg.JWKSURI,
 		RedirectURIs:            redirects,
-		TokenEndpointAuthMethod: "private_key_jwt",
+		TokenEndpointAuthMethod: "private_key_jwt", //nolint:gosec // OAuth auth method identifier, not a credential
 	}
 	if err := meta.Validate(cfg.ClientID); err != nil {
 		return nil, fmt.Errorf("invalid agent config: %w", err)
@@ -433,7 +433,7 @@ func (a *Agent) RootKid() string {
 // MetadataHandler returns an http.Handler serving the agent's CIMD JSON document.
 func (a *Agent) MetadataHandler() http.Handler {
 	body, _ := json.Marshal(a.meta)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "public, max-age=300")
 		w.WriteHeader(http.StatusOK)
@@ -444,7 +444,7 @@ func (a *Agent) MetadataHandler() http.Handler {
 // JWKSHandler returns an http.Handler serving the agent's public JWKS document.
 func (a *Agent) JWKSHandler() http.Handler {
 	body, _ := json.Marshal(a.JWKS())
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "public, max-age=300")
 		w.WriteHeader(http.StatusOK)

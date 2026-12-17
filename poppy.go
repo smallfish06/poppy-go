@@ -17,26 +17,32 @@ import (
 	"strings"
 )
 
-const (
-	// ProtocolVersion is the Personal Agent Protocol version implemented by this SDK.
-	ProtocolVersion = "1.0"
+// ProtocolVersion is the Personal Agent Protocol version implemented by this SDK.
+const ProtocolVersion = "1.0"
 
-	// HTTP headers defined or used by the Personal Agent Protocol.
+// HTTP headers defined or used by the Personal Agent Protocol.
+const (
 	HeaderSession       = "Poppy-Session"
 	HeaderVersion       = "Poppy-Version"
 	HeaderExtensions    = "Poppy-Extensions"
 	HeaderDPoP          = "DPoP"
 	HeaderAuthorization = "Authorization"
+)
 
-	// JWT typ header values defined by Poppy and RFC 9449.
+// JWT typ header values defined by Poppy and RFC 9449.
+const (
 	TypSessionJWT    = "poppy-session+jwt"
 	TypDelegationJWT = "poppy-delegation+jwt"
 	TypDPoPJWT       = "dpop+jwt"
+)
 
-	// OAuth client assertion type for RFC 7523 private_key_jwt.
-	ClientAssertionTypeJWTBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+// ClientAssertionTypeJWTBearer is the RFC 7523 OAuth client assertion type URI.
+//
+//nolint:gosec // RFC 7523 standard URI constant, not a credential
+const ClientAssertionTypeJWTBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 
-	// Well-known discovery paths.
+// Well-known discovery paths defined by Poppy and RFC 8414/9728.
+const (
 	WellKnownPoppyPath               = "/.well-known/poppy.json"
 	WellKnownProtectedResourcePath   = "/.well-known/oauth-protected-resource"
 	WellKnownAuthorizationServerPath = "/.well-known/oauth-authorization-server"
@@ -543,7 +549,8 @@ func NormalizeHTU(rawURL string) (string, error) {
 	}
 	host := strings.ToLower(u.Hostname())
 	port := u.Port()
-	if port != "" && !((scheme == "https" && port == "443") || (scheme == "http" && port == "80")) {
+	isDefaultPort := (scheme == "https" && port == "443") || (scheme == "http" && port == "80")
+	if port != "" && !isDefaultPort {
 		if strings.Contains(host, ":") {
 			host = "[" + host + "]:" + port
 		} else {
