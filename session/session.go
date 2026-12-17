@@ -147,9 +147,22 @@ func (m *MemoryStore) pruneLocked(now time.Time) int {
 	return removed
 }
 
+// pruneInterval is how long after a prune the next one comes due whatever the
+// map sizes: a quarter of the shorter entry lifetime (SessionTTL for records,
+// MaxDelegationLifetime for bindings), and at least a minute. A periodic prune
+// then visits an entry about four times while it lives, instead of once a
+// minute for a day under the lock every verification needs.
+func (m *MemoryStore) pruneInterval() time.Duration {
+	life := MaxDelegationLifetime
+	if ttl := m.sessionTTL(); ttl > 0 {
+		life = min(life, ttl)
+	}
+	return max(time.Minute, life/4)
+}
+
 func (m *MemoryStore) maybePruneLocked(now time.Time) {
 	if len(m.sessions) > max(4096, 2*m.prunedSessions) || len(m.delegatedKey) > max(4096, 2*m.prunedBindings) ||
-		(!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
+		(!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= m.pruneInterval()) {
 		m.pruneLocked(now)
 	} else if m.lastPrune.IsZero() {
 		m.lastPrune = now
