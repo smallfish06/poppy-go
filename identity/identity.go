@@ -7,6 +7,8 @@ package identity
 import (
 	"context"
 	"crypto"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -131,8 +133,9 @@ type Fetcher interface {
 type FetcherOption func(*HTTPFetcher)
 
 // WithHTTPClient supplies a custom *http.Client for fetching CIMD and JWKS documents.
-// Note: when supplying a custom client, Redirect checking is still enforced per request
-// unless overridden by cloning the client's transport.
+// When c.Transport is non-nil it replaces NewSafeTransport, so WithAllowPrivateIPs has
+// no effect and the caller owns any SSRF / proxy protections. Redirect checking is
+// still enforced per request.
 func WithHTTPClient(c *http.Client) FetcherOption {
 	return func(f *HTTPFetcher) {
 		if c != nil {
@@ -188,10 +191,28 @@ type cachedJWKS struct {
 	keys      map[string]crypto.PublicKey
 	fetchedAt time.Time
 	expiresAt time.Time
+	// unusable maps a kid whose JWK was skipped to the reason, so that a lookup of
+	// a kid with no usable key can say why rather than "not found".
+	unusable map[string]error
 }
+
+// maxCacheEntries bounds each of HTTPFetcher's CIMD and JWKS caches. Both are
+// keyed by URLs the Personal Agent chooses, so without a bound any host serving
+// valid CIMDs could grow them without limit.
+const maxCacheEntries = 1024
+
+// maxUnusableKids bounds how many skipped kids a cached JWKS keeps a reason for,
+// besides the kid looked up when it was fetched. A JWKS may list thousands of
+// JWKs, and a reason per kid would make each cached document cost far more
+// memory than its usable keys.
+const maxUnusableKids = 16
 
 // HTTPFetcher resolves and caches Personal Agent CIMD documents and JWKS key sets
 // with SSRF-safe public-IP dialing and strict HTTPS/redirect rules (Poppy §3, §4.1).
+// Each cache holds at most 1024 documents: storing one into a cache full of
+// unexpired documents evicts an arbitrary one. The bound counts documents, not
+// bytes: a cached JWKS keeps every usable key it lists, so its size grows with
+// the body limit (DefaultMaxBodyBytes, or WithMaxBodyBytes).
 type HTTPFetcher struct {
 	transport          http.RoundTripper
 	timeout            time.Duration
@@ -405,13 +426,16 @@ func (f *HTTPFetcher) FetchMetadata(ctx context.Context, clientID string) (*Clie
 	}
 	if f.cacheTTL > 0 {
 		f.mu.Lock()
-		if len(f.metaCache) >= 1024 || now.Sub(f.lastMetaPrune) >= f.cacheTTL {
+		if len(f.metaCache) >= maxCacheEntries || now.Sub(f.lastMetaPrune) >= f.cacheTTL {
 			for k, e := range f.metaCache {
 				if !now.Before(e.expiresAt) {
 					delete(f.metaCache, k)
 				}
 			}
 			f.lastMetaPrune = now
+		}
+		if _, cached := f.metaCache[clientID]; !cached && len(f.metaCache) >= maxCacheEntries {
+			evictOne(f.metaCache)
 		}
 		f.metaCache[clientID] = cachedMetadata{meta: &meta, expiresAt: now.Add(f.cacheTTL)}
 		f.mu.Unlock()
@@ -451,13 +475,13 @@ func (f *HTTPFetcher) lookupJWKSKey(ctx context.Context, jwksURI, kid string, fo
 		if k, found := entry.keys[kid]; found {
 			return k, nil
 		}
-		return nil, fmt.Errorf("kid %q not found in JWKS", kid)
+		return nil, kidNotFoundError(kid, entry.unusable, "")
 	}
 	if ok && forceRefresh && now.Sub(entry.fetchedAt) < f.minRefreshInterval {
 		if k, found := entry.keys[kid]; found {
 			return k, nil
 		}
-		return nil, fmt.Errorf("kid %q not found in JWKS (refresh throttled)", kid)
+		return nil, kidNotFoundError(kid, entry.unusable, " (refresh throttled)")
 	}
 
 	client := &http.Client{
@@ -481,7 +505,10 @@ func (f *HTTPFetcher) lookupJWKSKey(ctx context.Context, jwksURI, kid string, fo
 	if err := json.Unmarshal(body, &set); err != nil {
 		return nil, fmt.Errorf("decode JWKS %q: %w", jwksURI, err)
 	}
-	keys := make(map[string]crypto.PublicKey, len(set.Keys))
+	// The maps are not sized by len(set.Keys): the cache keeps them, and the
+	// document, which the Personal Agent chooses, may list thousands of JWKs.
+	keys := make(map[string]crypto.PublicKey)
+	var unusable map[string]error
 	for i := range set.Keys {
 		jwk := &set.Keys[i]
 		if jwk.Kid == "" {
@@ -489,14 +516,22 @@ func (f *HTTPFetcher) lookupJWKSKey(ctx context.Context, jwksURI, kid string, fo
 		}
 		pub, err := jwk.PublicKey()
 		if err != nil {
-			// Skip unsupported or non-signing keys (e.g. encryption keys) safely.
+			// Skip unsupported or non-signing keys (e.g. encryption keys) safely,
+			// keeping the first reason per kid for the error if that kid is looked
+			// up: always for kid, and for at most maxUnusableKids other kids.
+			if _, seen := unusable[jwk.Kid]; !seen && (jwk.Kid == kid || len(unusable) < maxUnusableKids) {
+				if unusable == nil {
+					unusable = make(map[string]error)
+				}
+				unusable[jwk.Kid] = err
+			}
 			continue
 		}
 		keys[jwk.Kid] = pub
 	}
 	if f.cacheTTL > 0 {
 		f.mu.Lock()
-		if len(f.jwksCache) >= 1024 || now.Sub(f.lastJWKSPrune) >= f.cacheTTL {
+		if len(f.jwksCache) >= maxCacheEntries || now.Sub(f.lastJWKSPrune) >= f.cacheTTL {
 			for k, e := range f.jwksCache {
 				if !now.Before(e.expiresAt) {
 					delete(f.jwksCache, k)
@@ -504,17 +539,40 @@ func (f *HTTPFetcher) lookupJWKSKey(ctx context.Context, jwksURI, kid string, fo
 			}
 			f.lastJWKSPrune = now
 		}
+		if _, cached := f.jwksCache[jwksURI]; !cached && len(f.jwksCache) >= maxCacheEntries {
+			evictOne(f.jwksCache)
+		}
 		f.jwksCache[jwksURI] = cachedJWKS{
 			keys:      keys,
 			fetchedAt: now,
 			expiresAt: now.Add(f.cacheTTL),
+			unusable:  unusable,
 		}
 		f.mu.Unlock()
 	}
 	if k, found := keys[kid]; found {
 		return k, nil
 	}
-	return nil, fmt.Errorf("kid %q not found in JWKS", kid)
+	return nil, kidNotFoundError(kid, unusable, "")
+}
+
+// kidNotFoundError reports that a JWKS has no usable key for kid. If the JWKS
+// lists kid but its key was skipped (for example an encryption key, an RSA key
+// under 2048 bits, or a curve other than P-256), the error says so and wraps the
+// reason, rather than claiming the kid is missing.
+func kidNotFoundError(kid string, unusable map[string]error, note string) error {
+	if reason, ok := unusable[kid]; ok {
+		return fmt.Errorf("kid %q is in JWKS but unusable%s: %w", kid, note, reason)
+	}
+	return fmt.Errorf("kid %q not found in JWKS%s", kid, note)
+}
+
+// evictOne deletes an arbitrary entry from cache, which is full of unexpired entries.
+func evictOne[V any](cache map[string]V) {
+	for k := range cache {
+		delete(cache, k)
+		return
+	}
 }
 
 func (f *HTTPFetcher) doGet(ctx context.Context, client *http.Client, target string) ([]byte, error) {
@@ -596,6 +654,10 @@ func (s *StaticFetcher) FetchKey(_ context.Context, clientID, kid string) (crypt
 
 // ReplayStore records seen JWT IDs (jti) until expiration to prevent replay attacks.
 // Implement this interface with Redis/Valkey for multi-replica deployments.
+//
+// Both namespace and jti come from the client: the namespace carries its client_id
+// (or DPoP key thumbprint), and the jti may be as long as the token allows. Storing a
+// fixed-size digest of the pair, as MemoryReplayStore does, keeps every entry small.
 type ReplayStore interface {
 	// CheckAndRemember atomically checks whether (namespace, jti) was already seen.
 	// If unseen, it records the entry for ttl and returns (false, nil).
@@ -604,7 +666,10 @@ type ReplayStore interface {
 }
 
 // NoopReplayStore is a ReplayStore that disables replay tracking. Pass it to a
-// verifier's Replay field to explicitly opt out of default in-memory replay protection.
+// verifier's Replay field to explicitly opt out of default in-memory replay protection
+// (for example, on Session endpoints where HTTP clients may transparently retry an
+// idempotent request with the same Session JWT on a reused connection; §5.3 makes
+// Session jti replay rejection optional).
 var NoopReplayStore ReplayStore = noopReplayStore{}
 
 type noopReplayStore struct{}
@@ -614,20 +679,36 @@ func (noopReplayStore) CheckAndRemember(context.Context, string, string, time.Du
 }
 
 // MemoryReplayStore is a concurrency-safe in-memory ReplayStore with periodic and threshold-based expiry pruning.
+// It keys entries by a SHA-256 digest of (namespace, jti), so each takes the same memory whatever their length.
 type MemoryReplayStore struct {
 	Now func() time.Time
 
 	mu        sync.Mutex
-	entries   map[string]time.Time
+	entries   map[[sha256.Size]byte]time.Time
 	lastPrune time.Time
+	// prunedLen is len(entries) after the latest prune. The next threshold-triggered
+	// prune waits until entries has doubled since, so pruning costs O(1) per insert.
+	prunedLen int
 }
 
 // NewMemoryReplayStore creates an in-memory ReplayStore.
 func NewMemoryReplayStore() *MemoryReplayStore {
 	return &MemoryReplayStore{
 		Now:     time.Now,
-		entries: make(map[string]time.Time),
+		entries: make(map[[sha256.Size]byte]time.Time),
 	}
+}
+
+// replayKey digests (namespace, jti) with the namespace's length first, so that no
+// two pairs share a key (as "a\x00"+"bc" and "a"+"\x00bc" would if simply joined).
+func replayKey(namespace, jti string) [sha256.Size]byte {
+	h := sha256.New()
+	_, _ = h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(namespace))))
+	_, _ = h.Write([]byte(namespace))
+	_, _ = h.Write([]byte(jti))
+	var key [sha256.Size]byte
+	h.Sum(key[:0])
+	return key
 }
 
 func (m *MemoryReplayStore) nowTime() time.Time {
@@ -646,6 +727,7 @@ func (m *MemoryReplayStore) pruneLocked(now time.Time) int {
 		}
 	}
 	m.lastPrune = now
+	m.prunedLen = len(m.entries)
 	return removed
 }
 
@@ -660,10 +742,10 @@ func (m *MemoryReplayStore) Prune() int {
 // CheckAndRemember implements ReplayStore in memory with periodic and threshold-based expiry pruning.
 func (m *MemoryReplayStore) CheckAndRemember(_ context.Context, namespace, jti string, ttl time.Duration) (bool, error) {
 	now := m.nowTime()
-	key := namespace + "\x00" + jti
+	key := replayKey(namespace, jti)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.entries) > 4096 || (!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
+	if len(m.entries) > max(4096, 2*m.prunedLen) || (!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
 		m.pruneLocked(now)
 	} else if m.lastPrune.IsZero() {
 		m.lastPrune = now

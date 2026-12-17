@@ -94,6 +94,11 @@ type MemoryStore struct {
 	sessions     map[string]Record
 	delegatedKey map[string]delegatedBinding
 	lastPrune    time.Time
+	// prunedSessions and prunedBindings are the map sizes after the latest prune.
+	// The next threshold-triggered prune waits until a map has doubled since, so
+	// pruning costs O(1) per call rather than a scan of both maps on every request.
+	prunedSessions int
+	prunedBindings int
 }
 
 // NewMemoryStore creates an in-memory Session Store.
@@ -137,11 +142,27 @@ func (m *MemoryStore) pruneLocked(now time.Time) int {
 		}
 	}
 	m.lastPrune = now
+	m.prunedSessions = len(m.sessions)
+	m.prunedBindings = len(m.delegatedKey)
 	return removed
 }
 
+// pruneInterval is how long after a prune the next one comes due whatever the
+// map sizes: a quarter of the shorter entry lifetime (SessionTTL for records,
+// MaxDelegationLifetime for bindings), and at least a minute. A periodic prune
+// then visits an entry about four times while it lives, instead of once a
+// minute for a day under the lock every verification needs.
+func (m *MemoryStore) pruneInterval() time.Duration {
+	life := MaxDelegationLifetime
+	if ttl := m.sessionTTL(); ttl > 0 {
+		life = min(life, ttl)
+	}
+	return max(time.Minute, life/4)
+}
+
 func (m *MemoryStore) maybePruneLocked(now time.Time) {
-	if len(m.sessions) > 4096 || len(m.delegatedKey) > 4096 || (!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
+	if len(m.sessions) > max(4096, 2*m.prunedSessions) || len(m.delegatedKey) > max(4096, 2*m.prunedBindings) ||
+		(!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= m.pruneInterval()) {
 		m.pruneLocked(now)
 	} else if m.lastPrune.IsZero() {
 		m.lastPrune = now
@@ -329,14 +350,33 @@ type delegationPayload struct {
 // VerifyRequest extracts RequestInput from r and calls Verify.
 // On failure the returned error is a *poppy.Error (extractable via errors.AsType[*poppy.Error]).
 func (v *Verifier) VerifyRequest(r *http.Request) (*Result, error) {
-	return v.Verify(r.Context(), poppy.RequestInputFromHTTP(r, v.PublicBaseURL))
+	return v.Verify(r.Context(), poppy.RequestInputFromHTTP(r, v.publicBaseURL()))
+}
+
+// publicBaseURL returns v.PublicBaseURL, or "" for a nil v, whose Verify refuses
+// every request.
+func (v *Verifier) publicBaseURL() string {
+	if v == nil {
+		return ""
+	}
+	return v.PublicBaseURL
 }
 
 // Verify validates a framework-neutral HTTP RequestInput against Poppy 1.0 §3.4 and §5.2–§5.3.
 // On failure the returned error is a *poppy.Error (extractable via errors.AsType[*poppy.Error]).
+//
+// If ctx is the context of a request that v.Middleware has already verified and
+// req is that same request's input, Verify returns Middleware's Result rather
+// than verifying the Session JWT a second time (which replay protection would
+// refuse as a reused jti).
 func (v *Verifier) Verify(ctx context.Context, req poppy.RequestInput) (*Result, error) {
 	if v == nil || strings.TrimSpace(v.Audience) == "" {
 		return nil, poppy.InvalidSession("session verifier missing audience")
+	}
+	if ctx != nil {
+		if vr, ok := ctx.Value(verifiedKey{}).(*verifiedRequest); ok && vr.v == v && vr.in == req {
+			return vr.res, nil
+		}
 	}
 
 	rawSession := strings.TrimSpace(req.SessionHeader)
@@ -601,6 +641,19 @@ func (v *Verifier) Verify(ctx context.Context, req poppy.RequestInput) (*Result,
 
 type ctxKey struct{}
 
+// verifiedKey is the context key under which Middleware records the request it
+// verified, so that handlers verifying that request again with the same
+// Verifier (conversations.Handler, tasks.Handler, tasks.FeedbackHandler,
+// webjoin.Handler) get Middleware's Result instead of a replayed-jti error.
+// Unlike WithResult, only Middleware can set it.
+type verifiedKey struct{}
+
+type verifiedRequest struct {
+	v   *Verifier
+	in  poppy.RequestInput
+	res *Result
+}
+
 // WithResult attaches a verified Session Result to ctx.
 func WithResult(ctx context.Context, res *Result) context.Context {
 	return context.WithValue(ctx, ctxKey{}, res)
@@ -638,6 +691,11 @@ func WithErrorHandler(fn func(w http.ResponseWriter, r *http.Request, err *poppy
 
 // Middleware returns net/http middleware that verifies Poppy-Session headers and
 // attaches *Result to the request context.
+//
+// Handlers behind it may verify the same request again with v (as
+// conversations.Handler, tasks.Handler, tasks.FeedbackHandler and
+// webjoin.Handler do): VerifyRequest and Verify then return Middleware's Result
+// for it instead of checking the Session JWT, and its jti, a second time.
 func (v *Verifier) Middleware(opts ...MiddlewareOption) func(http.Handler) http.Handler {
 	cfg := middlewareConfig{}
 	for _, opt := range opts {
@@ -651,7 +709,8 @@ func (v *Verifier) Middleware(opts ...MiddlewareOption) func(http.Handler) http.
 				next.ServeHTTP(w, r)
 				return
 			}
-			res, err := v.VerifyRequest(r)
+			in := poppy.RequestInputFromHTTP(r, v.publicBaseURL())
+			res, err := v.Verify(r.Context(), in)
 			if err != nil {
 				pe, ok := errors.AsType[*poppy.Error](err)
 				if !ok {
@@ -664,7 +723,9 @@ func (v *Verifier) Middleware(opts ...MiddlewareOption) func(http.Handler) http.
 				}
 				return
 			}
-			next.ServeHTTP(w, r.WithContext(WithResult(r.Context(), res)))
+			ctx := WithResult(r.Context(), res)
+			ctx = context.WithValue(ctx, verifiedKey{}, &verifiedRequest{v: v, in: in, res: res})
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }

@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/smallfish06/poppy-go"
 	"github.com/smallfish06/poppy-go/session"
@@ -230,6 +232,21 @@ var ErrAccountRequired = errors.New("conversation uses the User's account; reque
 // the stored response if actionKey and canonicalBody match, and otherwise
 // *poppy.Error request_id_conflict. A stored response is returned even if the
 // conversation has closed since.
+//
+// canonicalBody is the request body with no insignificant whitespace, members
+// sorted by name (the decoded names, byte by byte) and numbers exactly as written;
+// compare it byte for byte. Strings, member names included, are not kept as sent:
+// they are re-encoded as encoding/json's Marshal writes them. Escapes are decoded;
+// then ", \, \b, \f, \n, \r and \t are written as two-character escapes, other
+// control characters, <, >, &, U+2028 and U+2029 as \u escapes, and everything
+// else as UTF-8. For example, "\u0041\/" becomes "A/" and "x<y" becomes
+// "x\u003cy".
+//
+// The format of canonicalBody may change between versions of this package: before
+// v0.3.0, numbers were decoded as float64, so 1.0 was stored as 1, 1e2 as 100, and
+// integers above 2^53 were rounded. So, in a Store shared by servers running
+// different versions (e.g. during a rolling upgrade), a retry handled by another
+// version than the original request can get request_id_conflict.
 type Store interface {
 	// LookupRequestID checks whether (clientID, userID, reqID) was already accepted.
 	// Handler does not use it to decide whether to run OnMessage (see the created
@@ -305,6 +322,11 @@ type MemoryStore struct {
 	requests  map[string]memRequest // key: clientID + \x00 + userID + \x00 + reqID
 	subs      map[string]map[chan struct{}]struct{}
 	lastPrune time.Time
+	// prunedConvs and prunedRequests are the map sizes after the latest prune. The
+	// next threshold-triggered prune waits until a map has doubled since, so that
+	// Starts do not each scan both maps while many entries are live.
+	prunedConvs    int
+	prunedRequests int
 }
 
 // memRequest is an accepted request ID: its stored response and the conversation
@@ -367,11 +389,26 @@ func (m *MemoryStore) pruneLocked(now time.Time) int {
 		}
 	}
 	m.lastPrune = now
+	m.prunedConvs = len(m.convs)
+	m.prunedRequests = len(m.requests)
 	return removed
 }
 
+func (m *MemoryStore) pruneInterval() time.Duration {
+	ret := m.retention()
+	if ret <= 0 {
+		return 0
+	}
+	return min(max(time.Minute, ret/4), 24*time.Hour)
+}
+
 func (m *MemoryStore) maybePruneLocked(now time.Time) {
-	if len(m.convs) > 4096 || len(m.requests) > 16384 || (!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
+	interval := m.pruneInterval()
+	if interval <= 0 {
+		return
+	}
+	if len(m.convs) > max(4096, 2*m.prunedConvs) || len(m.requests) > max(16384, 2*m.prunedRequests) ||
+		(!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= interval) {
 		m.pruneLocked(now)
 	} else if m.lastPrune.IsZero() {
 		m.lastPrune = now
@@ -822,7 +859,9 @@ type ReplyFunc func(ctx context.Context, msg Message) error
 
 // Responder handles incoming user messages asynchronously (or synchronously).
 // While Responder runs, the conversation's `working` state is true; when it returns,
-// `working` is automatically set back to false.
+// `working` is automatically set back to false, or, when several Responders run on the
+// conversation at once, when the last of them returns (see Handler.OnMessage). ctx is
+// cancelled by Handler.Shutdown.
 // IMPORTANT (§8.4): only include extension content in replies when sess.Extensions
 // declares that extension.
 type Responder func(ctx context.Context, sess *session.Result, convID string, userMsg Message, reply ReplyFunc)
@@ -843,11 +882,17 @@ type Handler struct {
 
 	// OnMessage is called whenever a new user message is accepted (start or follow-up).
 	// If nil, conversations accept and record messages immediately with working=false.
+	//
+	// The Handler counts the Responders running on each conversation and clears working
+	// when the last one returns. The count is per Handler, i.e. per process: when several
+	// replicas share a Store, a Responder returning on one replica can clear working while
+	// another replica's Responder on the same conversation still runs.
 	OnMessage Responder
 
 	// OnResponderPanic is optionally called when OnMessage panics inside its background
 	// goroutine. Panics are always recovered so the server does not crash and the
-	// conversation's working state is still decremented cleanly.
+	// conversation's working state is still decremented cleanly. A panic in
+	// OnResponderPanic itself is recovered and dropped.
 	OnResponderPanic func(convID string, recovered any)
 
 	// ResolveAccount optionally validates signed-in access tokens.
@@ -878,9 +923,30 @@ type Handler struct {
 	// BasePath is the mount prefix stripped before routing (e.g. "/poppy/conversations").
 	BasePath string
 
+	// MaxConcurrentResponders bounds how many OnMessage calls run at once, across all
+	// conversations; 0 (the default) means no bound. A message accepted while the bound
+	// is reached is still answered as usual and its conversation is working (§8.7); its
+	// Responder waits until a running one returns. Responders still waiting when
+	// Shutdown is called run with their context already cancelled, so every accepted
+	// message reaches OnMessage. Set it before the Handler serves.
+	MaxConcurrentResponders int
+
 	storeOnce sync.Once
-	workingMu sync.Mutex
+
+	lifecycleOnce sync.Once
+	baseCtx       context.Context    // passed to OnMessage; Shutdown cancels it
+	cancelBase    context.CancelFunc // cancels baseCtx
+	idle          chan struct{}      // closed once stopped and pending == 0
+	slots         chan struct{}      // one per running Responder; nil when unbounded
+
+	workingMu sync.Mutex // guards working, stopped and pending
 	working   map[string]*workingEntry
+	stopped   bool // Shutdown was called
+	pending   int  // Responders reserved and not yet finished
+
+	// onResponderQueued, a test hook (export_test.go), is called when a Responder starts
+	// waiting for a MaxConcurrentResponders slot.
+	onResponderQueued func(convID string)
 }
 
 type workingEntry struct {
@@ -909,6 +975,107 @@ func (h *Handler) store() Store {
 		}
 	})
 	return h.Store
+}
+
+// initLifecycle sets up, once, the context Responders run with, the channel Shutdown
+// waits on and the MaxConcurrentResponders slots.
+func (h *Handler) initLifecycle() {
+	h.lifecycleOnce.Do(func() {
+		h.baseCtx, h.cancelBase = context.WithCancel(context.Background())
+		h.idle = make(chan struct{})
+		if n := h.MaxConcurrentResponders; n > 0 {
+			h.slots = make(chan struct{}, n)
+		}
+	})
+}
+
+// stopping returns a channel that is closed once Shutdown was called.
+func (h *Handler) stopping() <-chan struct{} {
+	h.initLifecycle()
+	return h.baseCtx.Done()
+}
+
+// Shutdown stops the Handler: it cancels the context passed to OnMessage, ends the
+// Handler's event streams and answers its long polls, then waits until every Responder
+// has returned and its working update and OnResponderPanic call are done, or until ctx
+// is done, in which case it returns ctx.Err().
+//
+// From the first call on, while OnMessage is set, every request that carries a user
+// message gets HTTP 503 with Retry-After and is not accepted, so the Personal Agent can
+// send it again later, to this or another server, with the same request ID (§8.3). This
+// includes a retry of a message accepted before Shutdown: the 503 comes before the
+// Store looks up the request ID. An open event stream ends without waiting for more
+// events, possibly before it sent the latest ones (§8.6 lets the Company close a stream
+// at any time): the Personal Agent gets every event it has not received when it
+// reconnects with Last-Event-ID. A long poll (?wait) returns without waiting (§8.5).
+// The other requests are served as before.
+//
+// http.Server.Shutdown waits for open requests, event streams and long polls included,
+// until its context is done. So start Shutdown no later than http.Server.Shutdown, and
+// call it again afterwards to wait for the Responders; Shutdown may be called more than
+// once. For example, with one deadline for both:
+//
+//	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+//	defer cancel()
+//	srv.RegisterOnShutdown(func() { _ = h.Shutdown(ctx) }) // runs once srv stops accepting
+//	err := srv.Shutdown(ctx)                                // does not wait for streams
+//	err = errors.Join(err, h.Shutdown(ctx))                 // waits for the Responders
+func (h *Handler) Shutdown(ctx context.Context) error {
+	h.initLifecycle()
+	h.workingMu.Lock()
+	if !h.stopped {
+		h.stopped = true
+		if h.pending == 0 {
+			close(h.idle)
+		}
+	}
+	h.workingMu.Unlock()
+	h.cancelBase()
+	select {
+	case <-h.idle: // checked first: a done ctx does not hide that nothing runs
+		return nil
+	default:
+	}
+	select {
+	case <-h.idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// reserveResponder counts a Responder before the Store accepts its message, so that
+// Shutdown either waits for that Responder or refuses the request before the message
+// is accepted. It reports false, reserving nothing, once Shutdown was called.
+// dispatchResponder takes a reservation over; otherwise give it back with
+// releaseResponder.
+func (h *Handler) reserveResponder() bool {
+	h.initLifecycle()
+	h.workingMu.Lock()
+	defer h.workingMu.Unlock()
+	if h.stopped {
+		return false
+	}
+	h.pending++
+	return true
+}
+
+func (h *Handler) releaseResponder() {
+	h.workingMu.Lock()
+	defer h.workingMu.Unlock()
+	h.pending--
+	if h.stopped && h.pending == 0 {
+		close(h.idle)
+	}
+}
+
+// writeShuttingDown refuses a request after Shutdown. Retry-After asks the Personal
+// Agent to wait a little before sending it again, by which time this server is likely
+// gone.
+func writeShuttingDown(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, "conversations handler is shutting down", http.StatusServiceUnavailable)
 }
 
 func (h *Handler) maxWait() time.Duration {
@@ -1038,23 +1205,162 @@ func (h *Handler) readBodyAndCanonical(r *http.Request) ([]byte, string, *poppy.
 	if err != nil || int64(len(body)) > h.maxBodyBytes() {
 		return nil, "", poppy.InvalidRequest("request body too large or unreadable")
 	}
+	canon, perr := canonicalJSONObject(body)
+	if perr != nil {
+		return nil, "", perr
+	}
+	return body, canon, nil
+}
+
+// canonicalJSONObject re-encodes body, which must be a single JSON object, with sorted
+// member names and no insignificant whitespace, keeping numbers as written, so that a
+// retried request compares equal to the original (§8.3).
+//
+// Bodies that compare equal must also decode to the same request, so a body is
+// invalid_request when that is not certain: when it is not valid UTF-8 (encoding/json
+// decodes each invalid byte to U+FFFD, while data, context and extensions are kept as
+// sent), when an object repeats a member name (encoding/json keeps the last value, or
+// merges both into a struct field, while the canonical form keeps one), or when the
+// request object, its message or the message's author has member names that differ
+// only in case (encoding/json matches field names case-insensitively and the last one
+// wins, while the canonical form keeps both). One case is not caught: a \u escape of a
+// lone UTF-16 surrogate (e.g. \ud800) also decodes to U+FFFD, so bodies that differ
+// only in such escapes compare equal.
+func canonicalJSONObject(body []byte) (string, *poppy.Error) {
+	if !utf8.Valid(body) {
+		return "", poppy.InvalidRequest("request body must be valid UTF-8") // RFC 8259 §8.1
+	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
-	var generic any
-	if err := dec.Decode(&generic); err != nil {
-		return nil, "", poppy.InvalidRequest("request body must be valid JSON")
+	generic, perr := readCanonicalValue(dec)
+	if perr != nil {
+		return "", perr
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return nil, "", poppy.InvalidRequest("request body must be a single JSON object")
+		return "", poppy.InvalidRequest("request body must be a single JSON object")
 	}
-	if _, isObj := generic.(map[string]any); !isObj {
-		return nil, "", poppy.InvalidRequest("request body must be a JSON object")
+	obj, isObj := generic.(map[string]any)
+	if !isObj {
+		return "", poppy.InvalidRequest("request body must be a JSON object")
 	}
-	canon, err := json.Marshal(generic)
+	if perr := checkRequestNames(obj); perr != nil {
+		return "", perr
+	}
+	canon, err := json.Marshal(obj)
 	if err != nil {
-		return nil, "", poppy.InvalidRequest("failed to canonicalize JSON body")
+		return "", poppy.InvalidRequest("failed to canonicalize JSON body")
 	}
-	return body, string(canon), nil
+	return string(canon), nil
+}
+
+func errInvalidJSON() *poppy.Error { return poppy.InvalidRequest("request body must be valid JSON") }
+
+// readCanonicalValue reads the next JSON value from dec, which uses UseNumber, as
+// map[string]any, []any, string, json.Number, bool or nil. It refuses an object that
+// repeats a member name, and a number out of float64 range. dec.Token checks the
+// syntax and, as json.Unmarshal does, the nesting depth.
+func readCanonicalValue(dec *json.Decoder) (any, *poppy.Error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, errInvalidJSON()
+	}
+	if n, isNumber := tok.(json.Number); isNumber {
+		// A number out of float64 range was invalid_request while bodies were decoded with
+		// float64 numbers, and stored it would make the events undecodable for readers
+		// that use float64. The canonical form still keeps the exact text.
+		if _, err := strconv.ParseFloat(n.String(), 64); errors.Is(err, strconv.ErrRange) {
+			return nil, errInvalidJSON()
+		}
+		return n, nil
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return tok, nil
+	}
+	switch delim {
+	case '[':
+		arr := []any{}
+		for dec.More() {
+			v, perr := readCanonicalValue(dec)
+			if perr != nil {
+				return nil, perr
+			}
+			arr = append(arr, v)
+		}
+		if _, err := dec.Token(); err != nil { // ']'
+			return nil, errInvalidJSON()
+		}
+		return arr, nil
+	case '{':
+		obj := map[string]any{}
+		for dec.More() {
+			tok, err := dec.Token()
+			name, isName := tok.(string)
+			if err != nil || !isName {
+				return nil, errInvalidJSON()
+			}
+			if _, dup := obj[name]; dup {
+				return nil, poppy.InvalidRequest("request body must not repeat a member name")
+			}
+			v, perr := readCanonicalValue(dec)
+			if perr != nil {
+				return nil, perr
+			}
+			obj[name] = v
+		}
+		if _, err := dec.Token(); err != nil { // '}'
+			return nil, errInvalidJSON()
+		}
+		return obj, nil
+	}
+	return nil, errInvalidJSON() // Token reports a misplaced ']' or '}' as an error
+}
+
+// checkRequestNames refuses member names that differ only in case in the objects that
+// Handler decodes into structs: the request body, its "message" member (StartRequest,
+// MessageRequest) and the message's "author". Elsewhere, e.g. in data, context and
+// extensions, which Handler keeps as raw JSON, names may differ only in case.
+func checkRequestNames(body map[string]any) *poppy.Error {
+	obj := body
+	for _, member := range []string{"message", "author", ""} {
+		folded := make(map[string]bool, len(obj))
+		var next any
+		for name, v := range obj {
+			f := foldName(name)
+			if folded[f] {
+				return poppy.InvalidRequest("request body must not have member names that differ only in case")
+			}
+			folded[f] = true
+			if member != "" && f == foldName(member) {
+				next = v
+			}
+		}
+		var isObj bool
+		if obj, isObj = next.(map[string]any); !isObj {
+			return nil
+		}
+	}
+	return nil
+}
+
+// foldName folds name as encoding/json does to match it to a struct field: two names
+// fold equal exactly when strings.EqualFold reports them equal.
+func foldName(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range name {
+		// The smallest rune in r's case folding orbit.
+		for {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				r = next
+				break
+			}
+			r = next
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request, sess *session.Result, owner Owner) {
@@ -1092,6 +1398,19 @@ func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request, sess *sess
 		}
 	}
 
+	reserved := false
+	if req.Message != nil && h.OnMessage != nil {
+		if reserved = h.reserveResponder(); !reserved {
+			writeShuttingDown(w)
+			return
+		}
+		defer func() {
+			if reserved {
+				h.releaseResponder()
+			}
+		}()
+	}
+
 	// The Store decides atomically whether this request ID is new (§8.3): only the
 	// request that created the conversation runs the Responder, never a retry.
 	convID, cached, created, err := h.store().Start(r.Context(), owner, req, "POST /", canon)
@@ -1099,11 +1418,12 @@ func (h *Handler) handleStart(w http.ResponseWriter, r *http.Request, sess *sess
 		h.writeStoreError(w, err)
 		return
 	}
-	if created && req.Message != nil && h.OnMessage != nil {
+	if created && reserved {
 		msgCopy := *req.Message
 		msgCopy.ID = req.ID
 		msgCopy.Role = RoleUser
 		h.dispatchResponder(sess, convID, msgCopy)
+		reserved = false // the Responder releases it
 	}
 	writeCachedResponse(w, cached)
 }
@@ -1128,17 +1448,31 @@ func (h *Handler) handlePostMessage(w http.ResponseWriter, r *http.Request, sess
 		return
 	}
 
+	reserved := false
+	if h.OnMessage != nil {
+		if reserved = h.reserveResponder(); !reserved {
+			writeShuttingDown(w)
+			return
+		}
+		defer func() {
+			if reserved {
+				h.releaseResponder()
+			}
+		}()
+	}
+
 	actionKey := "POST /" + convID + "/messages"
 	_, cached, created, err := h.store().AppendUserMessage(r.Context(), owner, convID, req, actionKey, canon)
 	if err != nil {
 		h.writeStoreError(w, err)
 		return
 	}
-	if created && h.OnMessage != nil {
+	if created && reserved {
 		msgCopy := *req.Message
 		msgCopy.ID = req.ID
 		msgCopy.Role = RoleUser
 		h.dispatchResponder(sess, convID, msgCopy)
+		reserved = false // the Responder releases it
 	}
 	writeCachedResponse(w, cached)
 }
@@ -1174,6 +1508,8 @@ func (h *Handler) handleAction(w http.ResponseWriter, r *http.Request, owner Own
 	writeCachedResponse(w, cached)
 }
 
+// dispatchResponder runs OnMessage for an accepted user message in its own goroutine,
+// taking over a reservation from reserveResponder.
 func (h *Handler) dispatchResponder(sess *session.Result, convID string, userMsg Message) {
 	st := h.store()
 
@@ -1189,6 +1525,11 @@ func (h *Handler) dispatchResponder(sess *session.Result, convID string, userMsg
 	entry.refs++
 	h.workingMu.Unlock()
 
+	// entry.mu is held across SetWorking so that the updates of one conversation reach
+	// the Store in the order they are made: a message accepted while the previous
+	// Responder's working=false is in progress waits for it, and its working=true is
+	// written after it, so the conversation is working from the moment the request is
+	// answered until this Responder returns (§8.7).
 	entry.mu.Lock()
 	entry.count++
 	if entry.count == 1 {
@@ -1199,13 +1540,14 @@ func (h *Handler) dispatchResponder(sess *session.Result, convID string, userMsg
 	sessCopy := *sess
 	sessCopy.Extensions = slices.Clone(sess.Extensions)
 	go func() {
-		ctx := context.Background()
+		// Released last, so that Shutdown waits for the working update and the panic report.
+		defer h.releaseResponder()
 		defer func() {
 			r := recover()
 			entry.mu.Lock()
 			entry.count--
 			if entry.count == 0 {
-				_ = st.SetWorking(ctx, convID, false)
+				_ = st.SetWorking(context.Background(), convID, false)
 			}
 			entry.mu.Unlock()
 
@@ -1216,16 +1558,38 @@ func (h *Handler) dispatchResponder(sess *session.Result, convID string, userMsg
 			}
 			h.workingMu.Unlock()
 
-			if r != nil && h.OnResponderPanic != nil {
-				h.OnResponderPanic(convID, r)
+			if r != nil {
+				h.reportResponderPanic(convID, r)
 			}
 		}()
+		if h.slots != nil {
+			select {
+			case h.slots <- struct{}{}:
+			default:
+				if h.onResponderQueued != nil {
+					h.onResponderQueued(convID)
+				}
+				h.slots <- struct{}{}
+			}
+			defer func() { <-h.slots }()
+		}
 		reply := func(rctx context.Context, msg Message) error {
 			_, err := st.AppendCompanyMessage(rctx, convID, msg)
 			return err
 		}
-		h.OnMessage(ctx, &sessCopy, convID, userMsg, reply)
+		h.OnMessage(h.baseCtx, &sessCopy, convID, userMsg, reply)
 	}()
+}
+
+// reportResponderPanic passes a panic recovered from OnMessage to OnResponderPanic. It
+// runs in the Responder's goroutine, where an unrecovered panic ends the process, so a
+// panic in OnResponderPanic itself is recovered and dropped.
+func (h *Handler) reportResponderPanic(convID string, recovered any) {
+	if h.OnResponderPanic == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	h.OnResponderPanic(convID, recovered)
 }
 
 func (h *Handler) handleReadEvents(w http.ResponseWriter, r *http.Request, sess *session.Result, owner Owner, convID string) {
@@ -1292,28 +1656,36 @@ func (h *Handler) handleReadEvents(w http.ResponseWriter, r *http.Request, sess 
 		if len(resp.Events) == 0 && !resp.Closed {
 			timer := time.NewTimer(waitDur)
 			defer timer.Stop()
+			stopping := h.stopping()
 			wasWorking := resp.Working
-		waitLoop:
 			for {
+				last := false
 				select {
 				case <-r.Context().Done():
 					return
 				case <-timer.C:
-					resp, err = st.ReadEvents(r.Context(), owner, convID, cursor, limit)
-					if err != nil {
-						h.writeStoreError(w, err)
-						return
-					}
-					break waitLoop
+					last = true
+				case <-stopping:
+					// Handler.Shutdown: answer now (§8.5 lets the Company return sooner),
+					// so that http.Server.Shutdown does not wait for this request.
+					last = true
 				case <-sub:
-					resp, err = st.ReadEvents(r.Context(), owner, convID, cursor, limit)
-					if err != nil {
-						h.writeStoreError(w, err)
-						return
-					}
-					if len(resp.Events) > 0 || resp.Closed || (wasWorking && !resp.Working) {
-						break waitLoop
-					}
+				}
+				// As an event stream does, a long poll delivers nothing recorded after its
+				// Session ended, its delegation expired or its access token stopped
+				// resolving to the account: it answers with the page it has, which has no
+				// new events (§8.5 lets the Company return sooner), and the next read gets
+				// the error.
+				if !h.sessionStillValid(r.Context(), sess, owner) {
+					break
+				}
+				resp, err = st.ReadEvents(r.Context(), owner, convID, cursor, limit)
+				if err != nil {
+					h.writeStoreError(w, err)
+					return
+				}
+				if last || len(resp.Events) > 0 || resp.Closed || (wasWorking && !resp.Working) {
+					break
 				}
 			}
 		}
@@ -1445,10 +1817,15 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, sess *session
 
 	heartbeat := time.NewTicker(h.sseHeartbeatInterval())
 	defer heartbeat.Stop()
+	// Handler.Shutdown ends the stream (§8.6: the Company MAY close a stream at any
+	// time), so that http.Server.Shutdown does not wait for it.
+	stopping := h.stopping()
 
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-stopping:
 			return
 		case <-heartbeat.C:
 			if !h.sessionStillValid(r.Context(), sess, owner) {

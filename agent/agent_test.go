@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/smallfish06/poppy-go"
@@ -32,7 +33,7 @@ func TestDiscoverIssuerlessCompany(t *testing.T) {
 	srv = httptest.NewTLSServer(mux)
 	defer srv.Close()
 
-	client := agent.NewDiscoveryClient(agent.WithHTTPClient(srv.Client()))
+	client := agent.NewDiscoveryClient(agent.WithHTTPClient(srv.Client()), agent.WithAllowNonDefaultPorts(true))
 	company, err := client.Discover(t.Context(), srv.URL)
 	if err != nil {
 		t.Fatalf("Discover failed: %v", err)
@@ -87,7 +88,7 @@ func TestDiscoverCompanyWithOAuthIssuer(t *testing.T) {
 	srv = httptest.NewTLSServer(mux)
 	defer srv.Close()
 
-	client := agent.NewDiscoveryClient(agent.WithHTTPClient(srv.Client()))
+	client := agent.NewDiscoveryClient(agent.WithHTTPClient(srv.Client()), agent.WithAllowNonDefaultPorts(true))
 	company, err := client.Discover(t.Context(), srv.URL)
 	if err != nil {
 		t.Fatalf("Discover failed: %v", err)
@@ -129,8 +130,8 @@ func TestDiscoverRejectsUnclaimedProtectedResources(t *testing.T) {
 	srv = httptest.NewTLSServer(mux)
 	defer srv.Close()
 
-	client := agent.NewDiscoveryClient(agent.WithHTTPClient(srv.Client()))
-	if _, err := client.Discover(t.Context(), srv.URL); err == nil {
-		t.Fatal("expected discovery to reject issuer whose protected_resources omits domain")
+	client := agent.NewDiscoveryClient(agent.WithHTTPClient(srv.Client()), agent.WithAllowNonDefaultPorts(true))
+	if _, err := client.Discover(t.Context(), srv.URL); err == nil || !strings.Contains(err.Error(), "protected_resources does not include") {
+		t.Fatalf("Discover error = %v, want a refusal of the issuer whose protected_resources omits the domain", err)
 	}
 }

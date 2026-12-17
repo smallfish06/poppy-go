@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -110,6 +111,44 @@ func TestDPoPDefaultReplayAndNoopOptOut(t *testing.T) {
 	for i := range 2 {
 		if _, err := vNoop.Verify(t.Context(), proof, http.MethodGet, target, dpop.VerifyOptions{}); err != nil {
 			t.Fatalf("NoopReplayStore attempt %d failed: %v", i+1, err)
+		}
+	}
+}
+
+// A proof's htm is the method upper-cased, and Verifier refuses an empty htm.
+// Sign signs any RFC 9110 method token, which Verifier accepts for that method,
+// and refuses any other method instead of signing a proof no Verifier accepts.
+func TestSignerMethod(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := dpop.NewSigner(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const target = "https://api.company.example/v1/items"
+	v := &dpop.Verifier{Replay: identity.NoopReplayStore}
+	for _, m := range []string{"GET", "patch", "M-SEARCH", "VERSION-CONTROL", "X_1.0~!#$%&'*+^`|"} {
+		proof, err := signer.Sign(m, target, "", "")
+		if err != nil {
+			t.Errorf("Sign(%q): %v", m, err)
+			continue
+		}
+		verified, err := v.Verify(t.Context(), proof, m, target, dpop.VerifyOptions{})
+		if err != nil {
+			t.Errorf("Verifier refused a proof signed for %q: %v", m, err)
+		} else if want := strings.ToUpper(m); verified.HTM != want {
+			t.Errorf("Sign(%q): htm = %q, want %q", m, verified.HTM, want)
+		}
+	}
+	for _, m := range []string{
+		"", " ", "GE T", "GET ", "GET\r\n", "GET\x00", "(GET)", "GET/", `"GET"`, "GET,POST",
+		"G\u00c9T",  // a non-ASCII letter
+		"po\u017ft", // upper-cases to "POST" (U+017F LATIN SMALL LETTER LONG S)
+	} {
+		if _, err := signer.Sign(m, target, "", ""); err == nil {
+			t.Errorf("Sign(%q) signed a proof, want an error", m)
 		}
 	}
 }

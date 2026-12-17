@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -39,6 +40,11 @@ const (
 	// DefaultDiscoveryMaxBodyBytes bounds discovery HTTP response bodies.
 	DefaultDiscoveryMaxBodyBytes int64 = 256 * 1024
 )
+
+// methodRE matches a method that upper-cases to session-jwt.schema.json's htm
+// pattern ^[A-Z]+$. It is checked before upper-casing, because strings.ToUpper
+// maps some non-ASCII letters to ASCII ones ("ſ" to "S").
+var methodRE = regexp.MustCompile(`^[A-Za-z]+$`)
 
 // DiscoveredCompany holds the verified result of discovering a Company per Poppy 1.0 §3 & §3.2.
 type DiscoveredCompany struct {
@@ -69,6 +75,8 @@ func (c *DiscoveredCompany) SignInEnabled() bool {
 type DiscoverOption func(*DiscoveryClient)
 
 // WithHTTPClient supplies a custom *http.Client transport/timeout for DiscoveryClient.
+// When c.Transport is non-nil it replaces identity.NewSafeTransport, so
+// WithAllowPrivateIPs has no effect and the caller owns any SSRF / proxy protections.
 func WithHTTPClient(c *http.Client) DiscoverOption {
 	return func(d *DiscoveryClient) {
 		if c != nil {
@@ -89,6 +97,18 @@ func WithAllowPrivateIPs(allow bool) DiscoverOption {
 	}
 }
 
+// WithAllowNonDefaultPorts lets Discover use a Company on a port other than 443,
+// whether domainOrURL names the port or a redirect of its poppy.json or protected
+// resource metadata leads to it. Personal Agents use a Company on another port only
+// when configured to on purpose, such as for testing (§3.1), so by default Discover
+// refuses such a Company before sending it any request. The OAuth issuer, and its
+// metadata, may be on any port.
+func WithAllowNonDefaultPorts(allow bool) DiscoverOption {
+	return func(d *DiscoveryClient) {
+		d.allowNonDefaultPorts = allow
+	}
+}
+
 // WithUserAgent sets the User-Agent header sent during Company discovery.
 func WithUserAgent(ua string) DiscoverOption {
 	return func(d *DiscoveryClient) {
@@ -99,11 +119,12 @@ func WithUserAgent(ua string) DiscoverOption {
 // DiscoveryClient discovers and verifies a Company's poppy.json, RFC 9728 Protected
 // Resource Metadata, and RFC 8414 OAuth Authorization Server Metadata (§3, §3.2).
 type DiscoveryClient struct {
-	transport       http.RoundTripper
-	timeout         time.Duration
-	maxBodyBytes    int64
-	allowPrivateIPs bool
-	userAgent       string
+	transport            http.RoundTripper
+	timeout              time.Duration
+	maxBodyBytes         int64
+	allowPrivateIPs      bool
+	allowNonDefaultPorts bool
+	userAgent            string
 }
 
 // NewDiscoveryClient constructs an SSRF-safe Poppy 1.0 discovery client.
@@ -125,12 +146,20 @@ func NewDiscoveryClient(opts ...DiscoverOption) *DiscoveryClient {
 }
 
 // Discover resolves and validates a Company from a domain (e.g. "goinsider.kr") or HTTPS URL.
+// The Company must be on port 443 unless WithAllowNonDefaultPorts is set (§3.1).
 func (d *DiscoveryClient) Discover(ctx context.Context, domainOrURL string) (*DiscoveredCompany, error) {
 	targetURL, err := wellKnownPoppyURL(domainOrURL)
 	if err != nil {
 		return nil, err
 	}
-	httpClient := d.httpsRedirectClient(5)
+	if u, err := url.Parse(targetURL); err != nil {
+		return nil, err
+	} else if err := d.checkCompanyPort(u); err != nil {
+		return nil, err
+	}
+	// The port check also runs on every redirect, so a poppy.json that redirects
+	// to another port is refused before any request is sent there.
+	httpClient := d.httpsRedirectClient(5, d.checkCompanyPort)
 	body, finalURL, status, err := d.doGet(ctx, httpClient, targetURL)
 	if err != nil {
 		return nil, fmt.Errorf("fetch %s: %w", targetURL, err)
@@ -150,8 +179,14 @@ func (d *DiscoveryClient) Discover(ctx context.Context, domainOrURL string) (*Di
 	if err := doc.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid poppy.json: %w", err)
 	}
-	if !strings.EqualFold(doc.Organization.Domain, finalURL.Host) {
-		return nil, fmt.Errorf("organization.domain %q does not match serving host %q", doc.Organization.Domain, finalURL.Host)
+	// §3.1: organization.domain is the host that served the document after redirects,
+	// with its port only when that isn't 443.
+	servingHost := finalURL.Host
+	if finalURL.Port() == "443" {
+		servingHost = strings.TrimSuffix(servingHost, ":443")
+	}
+	if !strings.EqualFold(doc.Organization.Domain, servingHost) {
+		return nil, fmt.Errorf("organization.domain %q does not match serving host %q", doc.Organization.Domain, servingHost)
 	}
 
 	domainResource := "https://" + strings.ToLower(doc.Organization.Domain)
@@ -164,7 +199,8 @@ func (d *DiscoveryClient) Discover(ctx context.Context, domainOrURL string) (*Di
 
 	// §3.2: Discover OAuth issuer from https://{organization.domain}/.well-known/oauth-protected-resource.
 	prmURL := domainResource + poppy.WellKnownProtectedResourcePath
-	prmBody, _, prmStatus, err := d.doGet(ctx, d.httpsRedirectClient(3), prmURL)
+	// It is the Company's own metadata, so its redirects get the same port check.
+	prmBody, _, prmStatus, err := d.doGet(ctx, d.httpsRedirectClient(3, d.checkCompanyPort), prmURL)
 	if err != nil {
 		return nil, fmt.Errorf("fetch domain protected resource metadata %s: %w", prmURL, err)
 	}
@@ -207,7 +243,7 @@ func (d *DiscoveryClient) Discover(ctx context.Context, domainOrURL string) (*Di
 	if err != nil {
 		return nil, err
 	}
-	asmBody, _, asmStatus, err := d.doGet(ctx, d.httpsRedirectClient(3), asmURL)
+	asmBody, _, asmStatus, err := d.doGet(ctx, d.httpsRedirectClient(3, nil), asmURL)
 	if err != nil {
 		return nil, fmt.Errorf("fetch authorization server metadata %s: %w", asmURL, err)
 	}
@@ -301,7 +337,21 @@ func rfc8414MetadataURL(issuer string) (string, error) {
 	return "https://" + u.Host + poppy.WellKnownAuthorizationServerPath + path, nil
 }
 
-func (d *DiscoveryClient) httpsRedirectClient(maxRedirects int) *http.Client {
+// checkCompanyPort refuses a Company URL on a port other than 443 unless
+// WithAllowNonDefaultPorts is set (§3.1).
+func (d *DiscoveryClient) checkCompanyPort(u *url.URL) error {
+	if d.allowNonDefaultPorts {
+		return nil
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return fmt.Errorf("refusing Company %q on port %s: Personal Agents use a Company on a port other than 443 only when configured to (§3.1, WithAllowNonDefaultPorts)", u.Host, port)
+	}
+	return nil
+}
+
+// httpsRedirectClient follows at most maxRedirects HTTPS redirects, each of which
+// must also pass check when it is not nil.
+func (d *DiscoveryClient) httpsRedirectClient(maxRedirects int, check func(*url.URL) error) *http.Client {
 	return &http.Client{
 		Transport: d.transport,
 		Timeout:   d.timeout,
@@ -311,6 +361,9 @@ func (d *DiscoveryClient) httpsRedirectClient(maxRedirects int) *http.Client {
 			}
 			if !strings.EqualFold(req.URL.Scheme, "https") {
 				return errors.New("non-HTTPS redirect rejected")
+			}
+			if check != nil {
+				return check(req.URL)
 			}
 			return nil
 		},
@@ -331,6 +384,12 @@ func (d *DiscoveryClient) doGet(ctx context.Context, client *http.Client, target
 		return nil, nil, 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		// Callers use only the status of other responses: a protected resource
+		// metadata 404 means "no issuer" (§3.2) whatever its body, so its size
+		// must not turn that into an error.
+		return nil, resp.Request.URL, resp.StatusCode, nil
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, d.maxBodyBytes+1))
 	if err != nil {
 		return nil, resp.Request.URL, resp.StatusCode, err
@@ -689,7 +748,15 @@ func (s *Session) RotateDelegatedKey() error {
 }
 
 // SignSessionJWT signs a single-request Poppy-Session JWT for (method, targetURL, optional accessToken).
+//
+// The JWT's htm is method upper-cased. session-jwt.schema.json allows only
+// upper-case ASCII letters in htm, so an empty method, or one with any other
+// character such as "M-SEARCH" or "GE T", returns an error instead of a JWT that
+// Companies refuse.
 func (s *Session) SignSessionJWT(method, targetURL, accessToken string) (string, error) {
+	if !methodRE.MatchString(method) {
+		return "", fmt.Errorf("invalid Session JWT method %q: htm must be ASCII letters (session-jwt.schema.json)", method)
+	}
 	htu, err := poppy.NormalizeHTU(targetURL)
 	if err != nil {
 		return "", err
@@ -759,10 +826,17 @@ func (s *Session) SignRequest(req *http.Request) error {
 	if req == nil || req.URL == nil {
 		return errors.New("nil request or URL")
 	}
+	method := req.Method
+	if method == "" {
+		method = http.MethodGet // net/http sends an empty Method as GET
+	}
 	_, accessToken, _ := poppy.ExtractAuthorizationToken(req.Header.Get(poppy.HeaderAuthorization))
-	tok, err := s.SignSessionJWT(req.Method, req.URL.String(), accessToken)
+	tok, err := s.SignSessionJWT(method, req.URL.String(), accessToken)
 	if err != nil {
 		return err
+	}
+	if req.Header == nil {
+		req.Header = make(http.Header)
 	}
 	req.Header.Set(poppy.HeaderSession, tok)
 	req.Header.Set(poppy.HeaderVersion, s.version)

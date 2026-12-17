@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,10 @@ const (
 	// DefaultClockSkew is the default future-iat tolerance.
 	DefaultClockSkew = 30 * time.Second
 )
+
+// tokenRE matches an RFC 9110 §5.6.2 token (1*tchar), the syntax of an HTTP
+// method (§9.1).
+var tokenRE = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
 // Proof represents a verified RFC 9449 DPoP proof.
 type Proof struct {
@@ -277,7 +282,15 @@ func (s *Signer) Thumbprint() string {
 }
 
 // Sign creates a fresh DPoP proof JWT for method, targetURL, optional accessToken, and optional nonce.
+//
+// The proof's htm is method upper-cased. method must be an HTTP method token
+// (RFC 9110 §9.1), such as "GET" or "M-SEARCH": an empty method, or one with a
+// space, a control character or a non-ASCII byte, returns an error instead of
+// a proof that Verifier refuses. Pass "GET" for a request whose Method is empty.
 func (s *Signer) Sign(method, targetURL, accessToken, nonce string) (string, error) {
+	if !tokenRE.MatchString(method) {
+		return "", fmt.Errorf("invalid DPoP method %q: htm must be an HTTP method token (RFC 9110 §9.1)", method)
+	}
 	htu, err := poppy.NormalizeHTU(targetURL)
 	if err != nil {
 		return "", err

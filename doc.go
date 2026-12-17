@@ -6,8 +6,9 @@
 // The root package contains protocol constants, Poppy JSON error types,
 // RFC 6750/9449/9728 WWW-Authenticate challenges, version compatibility
 // helpers (§3.4), RFC 9651 Poppy-Extensions parsing, HTU normalization,
-// access token hashing, and framework-neutral [RequestInput] adapters for
-// net/http, Fiber, Gin, Echo, and custom gateways.
+// access token hashing, and the framework-neutral [RequestInput]: build it
+// with [RequestInputFromHTTP] for net/http, or fill it in directly from
+// Fiber, Gin, Echo, or a custom gateway (the SDK has no dependency on them).
 //
 // Protocol layers are organized into focused sub-packages:
 //

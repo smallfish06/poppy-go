@@ -146,6 +146,8 @@ mux.Handle("/poppy/feedback", tasks.FeedbackHandler(verifier, func(ctx context.C
 
 ### 4. Personal Agent Client Discovery & Request Signing
 
+`Discover` uses only a Company on port 443: a Company on another port, whether named in the input or reached by a redirect of its `poppy.json` or protected resource metadata, is refused unless the client is built with `agent.WithAllowNonDefaultPorts(true)` (§3.1: only when configured to on purpose, such as for testing).
+
 ```go
 dc := agent.NewDiscoveryClient()
 company, err := dc.Discover(ctx, "example.com")
@@ -183,6 +185,8 @@ Tested with Go `-race` unit/adversarial suites and the official **[Personal Agen
 | **1. Foundation** | **59 passed, 0 failed, 0 warnings** | `discovery.*`, `metadata.*`, `session.*` (`ES256` & `PS384` delegations), `session.invalid-everywhere`, `assertion.*` (`PS384`, `aud` array/endpoint, `jti` replay), `token.invented`, `token.in-url` |
 | **2. Interfaces** | **65 passed, 0 failed, 0 warnings, 0 skipped (100%)** | `openapi.*` (2), `mcp.*` (4), `tasks.*` (3), `feedback.*` (4), `web.*` (12), `conversations.*` (40, including SSE + `Last-Event-ID`, `wait`, cursors, idempotency, Direct Conversations, closing) |
 | **4. Extensions** | **1 passed, 0 failed, 0 warnings** | `extensions.not-returned` |
+
+To reproduce the validator run, follow the steps in [CONTRIBUTING.md](CONTRIBUTING.md#before-opening-a-pr).
 
 Run tests locally:
 
