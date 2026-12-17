@@ -90,10 +90,11 @@ func WithAllowPrivateIPs(allow bool) DiscoverOption {
 }
 
 // WithAllowNonDefaultPorts lets Discover use a Company on a port other than 443,
-// whether domainOrURL names the port or a poppy.json redirect leads to it. Personal
-// Agents use a Company on another port only when configured to on purpose, such as
-// for testing (§3.1), so by default Discover refuses such a Company before sending
-// it any request.
+// whether domainOrURL names the port or a redirect of its poppy.json or protected
+// resource metadata leads to it. Personal Agents use a Company on another port only
+// when configured to on purpose, such as for testing (§3.1), so by default Discover
+// refuses such a Company before sending it any request. The OAuth issuer, and its
+// metadata, may be on any port.
 func WithAllowNonDefaultPorts(allow bool) DiscoverOption {
 	return func(d *DiscoveryClient) {
 		d.allowNonDefaultPorts = allow
@@ -190,7 +191,8 @@ func (d *DiscoveryClient) Discover(ctx context.Context, domainOrURL string) (*Di
 
 	// §3.2: Discover OAuth issuer from https://{organization.domain}/.well-known/oauth-protected-resource.
 	prmURL := domainResource + poppy.WellKnownProtectedResourcePath
-	prmBody, _, prmStatus, err := d.doGet(ctx, d.httpsRedirectClient(3, nil), prmURL)
+	// It is the Company's own metadata, so its redirects get the same port check.
+	prmBody, _, prmStatus, err := d.doGet(ctx, d.httpsRedirectClient(3, d.checkCompanyPort), prmURL)
 	if err != nil {
 		return nil, fmt.Errorf("fetch domain protected resource metadata %s: %w", prmURL, err)
 	}

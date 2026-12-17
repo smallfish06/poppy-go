@@ -456,6 +456,21 @@ func TestDiscover(t *testing.T) {
 			wantRequests: []string{"example.com" + poppyPath},
 		},
 		{
+			// The protected resource metadata is the Company's own, so its 404 there
+			// would decide that the Company has no issuer (§3.2).
+			name:         "protected resource metadata redirect to a non-default port refused by default",
+			routes:       with(issuerlessSite(), "example.com"+prmPath, redirectTo("https://example.com:8443"+prmPath)),
+			wantErr:      `refusing Company "example.com:8443" on port 8443`,
+			wantRequests: []string{"example.com" + poppyPath, "example.com" + prmPath},
+		},
+		{
+			name: "protected resource metadata redirect to a non-default port with WithAllowNonDefaultPorts",
+			opts: allowPorts,
+			routes: with(with(signInSite(), "example.com"+prmPath, redirectTo("https://example.com:8443"+prmPath)),
+				"example.com:8443"+prmPath, jsonBody(http.StatusOK, prm(origin, origin))),
+			want: &signIn,
+		},
+		{
 			name:   "non-default port is part of organization.domain",
 			input:  "example.com:8443",
 			opts:   allowPorts,

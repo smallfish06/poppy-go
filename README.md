@@ -146,7 +146,7 @@ mux.Handle("/poppy/feedback", tasks.FeedbackHandler(verifier, func(ctx context.C
 
 ### 4. Personal Agent Client Discovery & Request Signing
 
-`Discover` uses only a Company on port 443: a Company on another port, whether named in the input or reached by a `poppy.json` redirect, is refused unless the client is built with `agent.WithAllowNonDefaultPorts(true)` (§3.1: only when configured to on purpose, such as for testing).
+`Discover` uses only a Company on port 443: a Company on another port, whether named in the input or reached by a redirect of its `poppy.json` or protected resource metadata, is refused unless the client is built with `agent.WithAllowNonDefaultPorts(true)` (§3.1: only when configured to on purpose, such as for testing).
 
 ```go
 dc := agent.NewDiscoveryClient()
