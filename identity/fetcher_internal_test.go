@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -135,5 +137,79 @@ func TestHTTPFetcherReportsUnusableKid(t *testing.T) {
 		if pub, _, err := f.FetchKey(t.Context(), clientID, "both"); err != nil || pub == nil {
 			t.Errorf("kid with an unusable and a usable key, %s JWKS: (%v, %v); want the usable key", path, pub, err)
 		}
+	}
+}
+
+// FetchKey caches a JWKS before any signature is checked, so any host serving
+// CIMDs can fill the JWKS cache with documents of its choosing. A cached JWKS
+// whose JWKs are all unusable must cost little memory, however many JWKs it
+// lists: the cache's bound is a number of documents, not of bytes.
+func TestHTTPFetcherCachedUnusableJWKSIsSmall(t *testing.T) {
+	// A JWKS of DefaultMaxBodyBytes made of the smallest JWKs: {"kid":"<n>"}.
+	var b strings.Builder
+	b.WriteString(`{"keys":[{"kid":"0"}`)
+	lastKid := "0"
+	for i := 1; ; i++ {
+		jwk := `,{"kid":"` + strconv.Itoa(i) + `"}`
+		if int64(b.Len()+len(jwk)+len(`]}`)) > DefaultMaxBodyBytes {
+			break
+		}
+		b.WriteString(jwk)
+		lastKid = strconv.Itoa(i)
+	}
+	b.WriteString(`]}`)
+	jwksBody := b.String()
+
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := jwksBody
+		if !strings.HasSuffix(r.URL.Path, "/jwks.json") {
+			meta, err := json.Marshal(ClientMetadata{
+				ClientID:                r.URL.String(),
+				ClientName:              "Agent",
+				JWKSURI:                 r.URL.String() + "/jwks.json",
+				RedirectURIs:            []string{},
+				TokenEndpointAuthMethod: "private_key_jwt",
+			})
+			if err != nil {
+				return nil, err
+			}
+			body = string(meta)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	f := NewHTTPFetcher(WithHTTPClient(&http.Client{Transport: rt}))
+	now := time.Unix(1790900000, 0)
+	f.now = func() time.Time { return now } // nothing expires
+
+	heap := func() int64 {
+		runtime.GC()
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		return int64(ms.HeapAlloc)
+	}
+	clientID := func(i int) string { return fmt.Sprintf("https://agent.example/a%d", i) }
+	unusable := func(kid string) string { return fmt.Sprintf("kid %q is in JWKS but unusable", kid) }
+	const agents = 32
+	before := heap()
+	for i := range agents {
+		// The kid looked up is the last one listed: its reason is kept however
+		// many JWKs come before it.
+		if _, _, err := f.FetchKey(t.Context(), clientID(i), lastKid); err == nil || !strings.Contains(err.Error(), unusable(lastKid)) {
+			t.Fatalf("FetchKey(%q, %q) error = %v; want %q", clientID(i), lastKid, err, unusable(lastKid))
+		}
+	}
+	perAgent := (heap() - before) / agents
+	runtime.KeepAlive(f)
+	if len(f.jwksCache) != agents {
+		t.Fatalf("JWKS cache holds %d documents; want %d", len(f.jwksCache), agents)
+	}
+	// From the cache, the first kids listed are still reported as unusable.
+	if _, _, err := f.FetchKey(t.Context(), clientID(0), "1"); err == nil || !strings.Contains(err.Error(), unusable("1")) {
+		t.Fatalf("FetchKey(%q, \"1\") from the cache: error = %v; want %q", clientID(0), err, unusable("1"))
+	}
+	t.Logf("each cached %d-byte JWKS of unusable JWKs (and its CIMD) retains %d bytes", len(jwksBody), perAgent)
+	if perAgent > 16*1024 {
+		t.Fatalf("each cached %d-byte JWKS of unusable JWKs (and its CIMD) retains %d bytes; want at most 16 KiB", len(jwksBody), perAgent)
 	}
 }

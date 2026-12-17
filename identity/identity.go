@@ -200,10 +200,18 @@ type cachedJWKS struct {
 // valid CIMDs could grow them without limit.
 const maxCacheEntries = 1024
 
+// maxUnusableKids bounds how many skipped kids a cached JWKS keeps a reason for,
+// besides the kid looked up when it was fetched. A JWKS may list thousands of
+// JWKs, and a reason per kid would make each cached document cost far more
+// memory than its usable keys.
+const maxUnusableKids = 16
+
 // HTTPFetcher resolves and caches Personal Agent CIMD documents and JWKS key sets
 // with SSRF-safe public-IP dialing and strict HTTPS/redirect rules (Poppy §3, §4.1).
 // Each cache holds at most 1024 documents: storing one into a cache full of
-// unexpired documents evicts an arbitrary one.
+// unexpired documents evicts an arbitrary one. The bound counts documents, not
+// bytes: a cached JWKS keeps every usable key it lists, so its size grows with
+// the body limit (DefaultMaxBodyBytes, or WithMaxBodyBytes).
 type HTTPFetcher struct {
 	transport          http.RoundTripper
 	timeout            time.Duration
@@ -496,7 +504,9 @@ func (f *HTTPFetcher) lookupJWKSKey(ctx context.Context, jwksURI, kid string, fo
 	if err := json.Unmarshal(body, &set); err != nil {
 		return nil, fmt.Errorf("decode JWKS %q: %w", jwksURI, err)
 	}
-	keys := make(map[string]crypto.PublicKey, len(set.Keys))
+	// The maps are not sized by len(set.Keys): the cache keeps them, and the
+	// document, which the Personal Agent chooses, may list thousands of JWKs.
+	keys := make(map[string]crypto.PublicKey)
 	var unusable map[string]error
 	for i := range set.Keys {
 		jwk := &set.Keys[i]
@@ -506,8 +516,9 @@ func (f *HTTPFetcher) lookupJWKSKey(ctx context.Context, jwksURI, kid string, fo
 		pub, err := jwk.PublicKey()
 		if err != nil {
 			// Skip unsupported or non-signing keys (e.g. encryption keys) safely,
-			// keeping the first reason per kid for the error if that kid is looked up.
-			if _, seen := unusable[jwk.Kid]; !seen {
+			// keeping the first reason per kid for the error if that kid is looked
+			// up: always for kid, and for at most maxUnusableKids other kids.
+			if _, seen := unusable[jwk.Kid]; !seen && (jwk.Kid == kid || len(unusable) < maxUnusableKids) {
 				if unusable == nil {
 					unusable = make(map[string]error)
 				}
