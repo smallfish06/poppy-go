@@ -1655,6 +1655,14 @@ func (h *Handler) handleReadEvents(w http.ResponseWriter, r *http.Request, sess 
 					last = true
 				case <-sub:
 				}
+				// As an event stream does, a long poll delivers nothing recorded after its
+				// Session ended, its delegation expired or its access token stopped
+				// resolving to the account: it answers with the page it has, which has no
+				// new events (§8.5 lets the Company return sooner), and the next read gets
+				// the error.
+				if !h.sessionStillValid(r.Context(), sess, owner) {
+					break
+				}
 				resp, err = st.ReadEvents(r.Context(), owner, convID, cursor, limit)
 				if err != nil {
 					h.writeStoreError(w, err)
