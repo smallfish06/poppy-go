@@ -89,6 +89,17 @@ func WithAllowPrivateIPs(allow bool) DiscoverOption {
 	}
 }
 
+// WithAllowNonDefaultPorts lets Discover use a Company on a port other than 443,
+// whether domainOrURL names the port or a poppy.json redirect leads to it. Personal
+// Agents use a Company on another port only when configured to on purpose, such as
+// for testing (§3.1), so by default Discover refuses such a Company before sending
+// it any request.
+func WithAllowNonDefaultPorts(allow bool) DiscoverOption {
+	return func(d *DiscoveryClient) {
+		d.allowNonDefaultPorts = allow
+	}
+}
+
 // WithUserAgent sets the User-Agent header sent during Company discovery.
 func WithUserAgent(ua string) DiscoverOption {
 	return func(d *DiscoveryClient) {
@@ -99,11 +110,12 @@ func WithUserAgent(ua string) DiscoverOption {
 // DiscoveryClient discovers and verifies a Company's poppy.json, RFC 9728 Protected
 // Resource Metadata, and RFC 8414 OAuth Authorization Server Metadata (§3, §3.2).
 type DiscoveryClient struct {
-	transport       http.RoundTripper
-	timeout         time.Duration
-	maxBodyBytes    int64
-	allowPrivateIPs bool
-	userAgent       string
+	transport            http.RoundTripper
+	timeout              time.Duration
+	maxBodyBytes         int64
+	allowPrivateIPs      bool
+	allowNonDefaultPorts bool
+	userAgent            string
 }
 
 // NewDiscoveryClient constructs an SSRF-safe Poppy 1.0 discovery client.
@@ -125,12 +137,20 @@ func NewDiscoveryClient(opts ...DiscoverOption) *DiscoveryClient {
 }
 
 // Discover resolves and validates a Company from a domain (e.g. "goinsider.kr") or HTTPS URL.
+// The Company must be on port 443 unless WithAllowNonDefaultPorts is set (§3.1).
 func (d *DiscoveryClient) Discover(ctx context.Context, domainOrURL string) (*DiscoveredCompany, error) {
 	targetURL, err := wellKnownPoppyURL(domainOrURL)
 	if err != nil {
 		return nil, err
 	}
-	httpClient := d.httpsRedirectClient(5)
+	if u, err := url.Parse(targetURL); err != nil {
+		return nil, err
+	} else if err := d.checkCompanyPort(u); err != nil {
+		return nil, err
+	}
+	// The port check also runs on every redirect, so a poppy.json that redirects
+	// to another port is refused before any request is sent there.
+	httpClient := d.httpsRedirectClient(5, d.checkCompanyPort)
 	body, finalURL, status, err := d.doGet(ctx, httpClient, targetURL)
 	if err != nil {
 		return nil, fmt.Errorf("fetch %s: %w", targetURL, err)
@@ -170,7 +190,7 @@ func (d *DiscoveryClient) Discover(ctx context.Context, domainOrURL string) (*Di
 
 	// §3.2: Discover OAuth issuer from https://{organization.domain}/.well-known/oauth-protected-resource.
 	prmURL := domainResource + poppy.WellKnownProtectedResourcePath
-	prmBody, _, prmStatus, err := d.doGet(ctx, d.httpsRedirectClient(3), prmURL)
+	prmBody, _, prmStatus, err := d.doGet(ctx, d.httpsRedirectClient(3, nil), prmURL)
 	if err != nil {
 		return nil, fmt.Errorf("fetch domain protected resource metadata %s: %w", prmURL, err)
 	}
@@ -213,7 +233,7 @@ func (d *DiscoveryClient) Discover(ctx context.Context, domainOrURL string) (*Di
 	if err != nil {
 		return nil, err
 	}
-	asmBody, _, asmStatus, err := d.doGet(ctx, d.httpsRedirectClient(3), asmURL)
+	asmBody, _, asmStatus, err := d.doGet(ctx, d.httpsRedirectClient(3, nil), asmURL)
 	if err != nil {
 		return nil, fmt.Errorf("fetch authorization server metadata %s: %w", asmURL, err)
 	}
@@ -307,7 +327,21 @@ func rfc8414MetadataURL(issuer string) (string, error) {
 	return "https://" + u.Host + poppy.WellKnownAuthorizationServerPath + path, nil
 }
 
-func (d *DiscoveryClient) httpsRedirectClient(maxRedirects int) *http.Client {
+// checkCompanyPort refuses a Company URL on a port other than 443 unless
+// WithAllowNonDefaultPorts is set (§3.1).
+func (d *DiscoveryClient) checkCompanyPort(u *url.URL) error {
+	if d.allowNonDefaultPorts {
+		return nil
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return fmt.Errorf("refusing Company %q on port %s: Personal Agents use a Company on a port other than 443 only when configured to (§3.1, WithAllowNonDefaultPorts)", u.Host, port)
+	}
+	return nil
+}
+
+// httpsRedirectClient follows at most maxRedirects HTTPS redirects, each of which
+// must also pass check when it is not nil.
+func (d *DiscoveryClient) httpsRedirectClient(maxRedirects int, check func(*url.URL) error) *http.Client {
 	return &http.Client{
 		Transport: d.transport,
 		Timeout:   d.timeout,
@@ -317,6 +351,9 @@ func (d *DiscoveryClient) httpsRedirectClient(maxRedirects int) *http.Client {
 			}
 			if !strings.EqualFold(req.URL.Scheme, "https") {
 				return errors.New("non-HTTPS redirect rejected")
+			}
+			if check != nil {
+				return check(req.URL)
 			}
 			return nil
 		},

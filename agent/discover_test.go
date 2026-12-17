@@ -207,6 +207,7 @@ func TestDiscover(t *testing.T) {
 	issuerless := wantCompany{finalURL: origin + poppyPath, domain: "example.com", audience: origin}
 	signIn := wantCompany{finalURL: origin + poppyPath, domain: "example.com", issuer: origin, audience: origin, signIn: true, hasPRM: true}
 
+	allowPorts := []agent.DiscoverOption{agent.WithAllowNonDefaultPorts(true)}
 	port8443Site := func() map[string]http.Handler {
 		return map[string]http.Handler{
 			"example.com:8443" + poppyPath: jsonBody(http.StatusOK, poppyDoc("example.com:8443")),
@@ -424,11 +425,47 @@ func TestDiscover(t *testing.T) {
 			routes: issuerlessSite(),
 			want:   &wantCompany{finalURL: "https://EXAMPLE.COM" + poppyPath, domain: "example.com", audience: origin},
 		},
-		// §3.1: organization.domain carries the port when it isn't 443.
+		// §3.1: Personal Agents use a Company on another port only when configured to
+		// on purpose; organization.domain then carries the port.
+		{
+			name:         "non-default port refused by default",
+			input:        "example.com:8443",
+			routes:       port8443Site(),
+			wantErr:      `refusing Company "example.com:8443" on port 8443`,
+			wantRequests: []string{},
+		},
+		{
+			name:         "non-default port refused with WithAllowNonDefaultPorts(false)",
+			input:        "https://example.com:8443/",
+			opts:         []agent.DiscoverOption{agent.WithAllowNonDefaultPorts(false)},
+			routes:       port8443Site(),
+			wantErr:      `refusing Company "example.com:8443" on port 8443`,
+			wantRequests: []string{},
+		},
+		{
+			name:         "redirect to a non-default port refused by default",
+			routes:       with(port8443Site(), "example.com"+poppyPath, redirectTo("https://example.com:8443"+poppyPath)),
+			wantErr:      `refusing Company "example.com:8443" on port 8443`,
+			wantRequests: []string{"example.com" + poppyPath},
+		},
+		{
+			name: "redirect through a non-default port refused by default",
+			routes: with(with(issuerlessSite(), "example.com"+poppyPath, redirectTo("https://example.com:8443/hop")),
+				"example.com:8443/hop", redirectTo("https://www.example.com"+poppyPath)),
+			wantErr:      `refusing Company "example.com:8443" on port 8443`,
+			wantRequests: []string{"example.com" + poppyPath},
+		},
 		{
 			name:   "non-default port is part of organization.domain",
 			input:  "example.com:8443",
+			opts:   allowPorts,
 			routes: port8443Site(),
+			want:   &port8443,
+		},
+		{
+			name:   "redirect to a non-default port with WithAllowNonDefaultPorts",
+			opts:   allowPorts,
+			routes: with(port8443Site(), "example.com"+poppyPath, redirectTo("https://example.com:8443"+poppyPath)),
 			want:   &port8443,
 		},
 		{
@@ -617,7 +654,8 @@ func TestDiscover(t *testing.T) {
 
 // TestDiscoverDefaultTransportRefusesPrivateIPs checks that, without WithHTTPClient,
 // Discover dials through identity.NewSafeTransport and never connects to a loopback
-// Company (§3), and that WithAllowPrivateIPs lifts only that check.
+// Company (§3), and that WithAllowPrivateIPs lifts only that check. The httptest
+// server is not on port 443, so every client here also sets WithAllowNonDefaultPorts.
 func TestDiscoverDefaultTransportRefusesPrivateIPs(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -643,7 +681,8 @@ func TestDiscoverDefaultTransportRefusesPrivateIPs(t *testing.T) {
 		{"WithAllowPrivateIPs(false)", srv.URL, []agent.DiscoverOption{agent.WithAllowPrivateIPs(false)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := agent.NewDiscoveryClient(tc.opts...).Discover(t.Context(), tc.input)
+			opts := append([]agent.DiscoverOption{agent.WithAllowNonDefaultPorts(true)}, tc.opts...)
+			_, err := agent.NewDiscoveryClient(opts...).Discover(t.Context(), tc.input)
 			if err == nil || !strings.Contains(err.Error(), "non-public IP") {
 				t.Fatalf("Discover(%q) error = %v, want a non-public IP refusal", tc.input, err)
 			}
@@ -652,7 +691,7 @@ func TestDiscoverDefaultTransportRefusesPrivateIPs(t *testing.T) {
 
 	// With private IPs allowed, the connection is made and TLS verification (system
 	// roots, which do not include the httptest certificate) is what fails.
-	_, err = agent.NewDiscoveryClient(agent.WithAllowPrivateIPs(true)).Discover(t.Context(), srv.URL)
+	_, err = agent.NewDiscoveryClient(agent.WithAllowPrivateIPs(true), agent.WithAllowNonDefaultPorts(true)).Discover(t.Context(), srv.URL)
 	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); !ok {
 		t.Fatalf("Discover with WithAllowPrivateIPs(true) error = %v, want a certificate verification error", err)
 	}
