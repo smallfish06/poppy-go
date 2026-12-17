@@ -81,6 +81,8 @@ func WithHTTPClient(c *http.Client) DiscoverOption {
 }
 
 // WithAllowPrivateIPs allows connecting to loopback/private IPs during local tests.
+// The default transport ignores HTTP_PROXY / HTTPS_PROXY either way (see
+// identity.NewSafeTransport); supply your own with WithHTTPClient to use a proxy.
 func WithAllowPrivateIPs(allow bool) DiscoverOption {
 	return func(d *DiscoveryClient) {
 		d.allowPrivateIPs = allow

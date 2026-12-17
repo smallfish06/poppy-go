@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -158,5 +159,44 @@ func TestBrowserSessionJoinFullFlowAndNegativeCases(t *testing.T) {
 	mismatchRec := submit(codeB, cookieA)
 	if mismatchRec.Code < 400 || len(mismatchRec.Result().Cookies()) != 0 {
 		t.Fatalf("cookie/code mismatch must fail with no Set-Cookie: code=%d", mismatchRec.Code)
+	}
+}
+
+// A Handler without a Store defaults to one shared MemoryStore. Concurrent first
+// requests must neither race on that initialization nor end up with separate
+// stores (which would lose issued codes).
+func TestDefaultStoreSharedUnderConcurrency(t *testing.T) {
+	ag, h, mux := newTestJoinHandler(t)
+	h.Store = nil
+	sess, _ := ag.NewSession("https://company.example", "usr_join_default_store")
+
+	const n = 16
+	codes := make([]string, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://company.example/poppy/browser-session", nil))
+			if m := hiddenCodeRE.FindStringSubmatch(rec.Body.String()); len(m) == 2 {
+				codes[i] = m[1]
+			}
+		})
+	}
+	wg.Wait()
+
+	for i, code := range codes {
+		if code == "" {
+			t.Fatalf("page %d: missing code", i)
+		}
+		req := httptest.NewRequest(http.MethodPost, "https://company.example/poppy/browser-session/authorize", bytes.NewBufferString(`{"code":"`+code+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		if err := sess.SignRequest(req); err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Errorf("authorize code %d: status %d, body %s (code issued into a different store?)", i, rec.Code, rec.Body)
+		}
 	}
 }

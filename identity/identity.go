@@ -155,6 +155,8 @@ func WithCacheTTL(ttl time.Duration) FetcherOption {
 
 // WithAllowPrivateIPs allows connecting to loopback, private, and link-local IP addresses.
 // Intended ONLY for local integration tests (Poppy §3 forbids private destinations in production).
+// The fetcher ignores HTTP_PROXY / HTTPS_PROXY either way (see NewSafeTransport); supply
+// your own transport with WithHTTPClient to go through a proxy.
 func WithAllowPrivateIPs(allow bool) FetcherOption {
 	return func(f *HTTPFetcher) {
 		f.allowPrivateIPs = allow
@@ -229,14 +231,20 @@ func NewHTTPFetcher(opts ...FetcherOption) *HTTPFetcher {
 }
 
 // NewSafeTransport returns an *http.Transport whose DialContext verifies that every
-// resolved IP address is globally routable (blocking loopback, private, link-local,
-// multicast, and unspecified addresses per Poppy §3) unless allowPrivateIPs is true.
+// resolved IP address is globally routable (see IsPublicIP; per Poppy §3) unless
+// allowPrivateIPs is true.
+//
+// The transport never uses HTTP_PROXY / HTTPS_PROXY, whatever allowPrivateIPs is:
+// through a proxy, DialContext would only see the proxy's address, and the proxy
+// would then reach the agent-supplied destination without any IP check. Callers
+// that must go through a proxy supply their own transport and own that check.
 func NewSafeTransport(allowPrivateIPs bool) *http.Transport {
 	dialer := &net.Dialer{
 		Timeout:   5 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
 	if allowPrivateIPs {
 		tr.DialContext = dialer.DialContext
 		return tr
@@ -277,17 +285,75 @@ func NewSafeTransport(allowPrivateIPs bool) *http.Transport {
 	return tr
 }
 
-var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+// nonPublicIPv4Prefixes lists IANA special-purpose IPv4 ranges (RFC 6890 and
+// successors) that the netip.Addr predicates in IsPublicIP do not already cover.
+var nonPublicIPv4Prefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // "this network" (RFC 791); 0.0.0.0 reaches the local host on Linux
+	netip.MustParsePrefix("100.64.0.0/10"),   // shared address space / CGNAT (RFC 6598)
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments (RFC 6890)
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1 (RFC 5737)
+	netip.MustParsePrefix("192.88.99.0/24"),  // deprecated 6to4 relay anycast (RFC 7526)
+	netip.MustParsePrefix("198.18.0.0/15"),   // benchmarking (RFC 2544)
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2 (RFC 5737)
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3 (RFC 5737)
+	netip.MustParsePrefix("240.0.0.0/4"),     // reserved, incl. limited broadcast 255.255.255.255 (RFC 1112, RFC 919)
+}
 
-// IsPublicIP reports whether ip is a publicly routable unicast address.
+// ipv6GlobalUnicast is the only IPv6 range that holds publicly routable unicast
+// addresses (RFC 4291). Everything outside it is refused except the NAT64
+// well-known prefix (see nat64WellKnown), including local-use NAT64 64:ff9b:1::/48,
+// IPv4-compatible ::/96, discard-only 100::/64, SRv6 5f00::/16, ULA fc00::/7,
+// link-local fe80::/10, and multicast ff00::/8.
+var ipv6GlobalUnicast = netip.MustParsePrefix("2000::/3")
+
+// nat64WellKnown is the NAT64 well-known prefix (RFC 6052). On IPv6-only networks
+// with DNS64, every IPv4-only host resolves into it, so it is accepted when the
+// IPv4 address in its last 32 bits is public, and refused otherwise (e.g.
+// 64:ff9b::a9fe:a9fe translates to 169.254.169.254).
+var nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
+
+// nonPublicIPv6Prefixes lists special-purpose ranges inside 2000::/3.
+var nonPublicIPv6Prefixes = []netip.Prefix{
+	netip.MustParsePrefix("2001::/23"),     // IETF protocol assignments, incl. Teredo 2001::/32 (embeds IPv4) and ORCHID
+	netip.MustParsePrefix("2001:db8::/32"), // documentation (RFC 3849)
+	netip.MustParsePrefix("2002::/16"),     // 6to4: embeds an arbitrary IPv4 address, private ranges included (RFC 3056)
+	netip.MustParsePrefix("3fff::/20"),     // documentation (RFC 9637)
+}
+
+// IsPublicIP reports whether ip is a publicly routable unicast address. It refuses
+// loopback, private (RFC 1918, ULA), CGNAT, link-local, multicast, unspecified,
+// documentation, benchmarking and reserved ranges, and the IPv6 transition ranges
+// 6to4, Teredo and local-use NAT64. IPv4-mapped IPv6 addresses and addresses in the
+// NAT64 well-known prefix 64:ff9b::/96 are checked as the IPv4 address they embed.
+// Addresses with a zone are refused.
 func IsPublicIP(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.Zone() != "" {
+		return false
+	}
 	ip = ip.Unmap()
-	if !ip.IsValid() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || ip.IsInterfaceLocalMulticast() {
 		return false
 	}
-	if ip.Is4() && cgnatPrefix.Contains(ip) {
+	if ip.Is4() {
+		for _, p := range nonPublicIPv4Prefixes {
+			if p.Contains(ip) {
+				return false
+			}
+		}
+		return true
+	}
+	if nat64WellKnown.Contains(ip) {
+		b := ip.As16()
+		return IsPublicIP(netip.AddrFrom4([4]byte(b[12:])))
+	}
+	if !ipv6GlobalUnicast.Contains(ip) {
 		return false
+	}
+	for _, p := range nonPublicIPv6Prefixes {
+		if p.Contains(ip) {
+			return false
+		}
 	}
 	return true
 }
