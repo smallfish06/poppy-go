@@ -317,8 +317,7 @@ func parseSFBareItem(s string, pos int) (sfValue, int, error) {
 	case c == ':':
 		pos++
 		for pos < len(s) && s[pos] != ':' {
-			ch := s[pos]
-			if !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '+' || ch == '/' || ch == '=') {
+			if !isSFBase64Char(s[pos]) {
 				return nil, pos, errors.New("malformed byte sequence")
 			}
 			pos++
@@ -446,7 +445,7 @@ func skipSFParams(s string, pos int) (int, error) {
 }
 
 func parseSFKey(s string, pos int) (string, int, bool) {
-	if pos >= len(s) || !((s[pos] >= 'a' && s[pos] <= 'z') || s[pos] == '*') {
+	if pos >= len(s) || !isSFKeyStart(s[pos]) {
 		return "", pos, false
 	}
 	start := pos
@@ -513,6 +512,14 @@ func isPrintableASCII(s string) bool {
 		}
 	}
 	return true
+}
+
+func isSFBase64Char(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '='
+}
+
+func isSFKeyStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || c == '*'
 }
 
 func isSFTokenStart(c byte) bool {
