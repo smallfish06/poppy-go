@@ -1,7 +1,3 @@
-// Package poppy provides core constants, protocol error types, header parsers,
-// and framework-neutral HTTP primitives for the Personal Agent Protocol (Poppy 1.0).
-//
-// Specification: https://personalagentprotocol.org/docs/1.0/spec
 package poppy
 
 import (

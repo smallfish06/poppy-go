@@ -1,0 +1,21 @@
+name: Feature request
+description: Propose a new feature, Poppy extension, or API improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Proposal
+      description: Describe the feature or improvement you'd like to see.
+    validations:
+      required: true
+  - type: input
+    id: spec_section
+    attributes:
+      label: Related Poppy spec / extension (optional)
+      placeholder: "e.g. Mediated Sign-In, Links extension, Operations extension"
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or alternative designs you've considered.

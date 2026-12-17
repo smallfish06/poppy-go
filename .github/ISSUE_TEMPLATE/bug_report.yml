@@ -1,0 +1,49 @@
+name: Bug report
+description: Report a bug or spec conformance issue in poppy-go
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What went wrong?
+    validations:
+      required: true
+  - type: dropdown
+    id: package
+    attributes:
+      label: Affected package
+      options:
+        - poppy (root)
+        - discovery
+        - identity
+        - session
+        - dpop
+        - webjoin
+        - conversations
+        - tasks
+        - agent
+        - examples/company-server
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: "v0.3.0"
+  - type: input
+    id: spec_section
+    attributes:
+      label: Poppy 1.0 spec section (optional)
+      placeholder: "e.g. §5.3, §8.2"
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction
+      description: Minimal Go snippet, failing test case, or steps to reproduce
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
