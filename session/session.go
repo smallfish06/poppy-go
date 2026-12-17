@@ -334,9 +334,19 @@ func (v *Verifier) VerifyRequest(r *http.Request) (*Result, error) {
 
 // Verify validates a framework-neutral HTTP RequestInput against Poppy 1.0 §3.4 and §5.2–§5.3.
 // On failure the returned error is a *poppy.Error (extractable via errors.AsType[*poppy.Error]).
+//
+// If ctx is the context of a request that v.Middleware has already verified and
+// req is that same request's input, Verify returns Middleware's Result rather
+// than verifying the Session JWT a second time (which replay protection would
+// refuse as a reused jti).
 func (v *Verifier) Verify(ctx context.Context, req poppy.RequestInput) (*Result, error) {
 	if v == nil || strings.TrimSpace(v.Audience) == "" {
 		return nil, poppy.InvalidSession("session verifier missing audience")
+	}
+	if ctx != nil {
+		if vr, ok := ctx.Value(verifiedKey{}).(*verifiedRequest); ok && vr.v == v && vr.in == req {
+			return vr.res, nil
+		}
 	}
 
 	rawSession := strings.TrimSpace(req.SessionHeader)
@@ -601,6 +611,19 @@ func (v *Verifier) Verify(ctx context.Context, req poppy.RequestInput) (*Result,
 
 type ctxKey struct{}
 
+// verifiedKey is the context key under which Middleware records the request it
+// verified, so that handlers verifying that request again with the same
+// Verifier (conversations.Handler, tasks.Handler, tasks.FeedbackHandler,
+// webjoin.Handler) get Middleware's Result instead of a replayed-jti error.
+// Unlike WithResult, only Middleware can set it.
+type verifiedKey struct{}
+
+type verifiedRequest struct {
+	v   *Verifier
+	in  poppy.RequestInput
+	res *Result
+}
+
 // WithResult attaches a verified Session Result to ctx.
 func WithResult(ctx context.Context, res *Result) context.Context {
 	return context.WithValue(ctx, ctxKey{}, res)
@@ -638,6 +661,11 @@ func WithErrorHandler(fn func(w http.ResponseWriter, r *http.Request, err *poppy
 
 // Middleware returns net/http middleware that verifies Poppy-Session headers and
 // attaches *Result to the request context.
+//
+// Handlers behind it may verify the same request again with v (as
+// conversations.Handler, tasks.Handler, tasks.FeedbackHandler and
+// webjoin.Handler do): VerifyRequest and Verify then return Middleware's Result
+// for it instead of checking the Session JWT, and its jti, a second time.
 func (v *Verifier) Middleware(opts ...MiddlewareOption) func(http.Handler) http.Handler {
 	cfg := middlewareConfig{}
 	for _, opt := range opts {
@@ -651,7 +679,8 @@ func (v *Verifier) Middleware(opts ...MiddlewareOption) func(http.Handler) http.
 				next.ServeHTTP(w, r)
 				return
 			}
-			res, err := v.VerifyRequest(r)
+			in := poppy.RequestInputFromHTTP(r, v.PublicBaseURL)
+			res, err := v.Verify(r.Context(), in)
 			if err != nil {
 				pe, ok := errors.AsType[*poppy.Error](err)
 				if !ok {
@@ -664,7 +693,9 @@ func (v *Verifier) Middleware(opts ...MiddlewareOption) func(http.Handler) http.
 				}
 				return
 			}
-			next.ServeHTTP(w, r.WithContext(WithResult(r.Context(), res)))
+			ctx := WithResult(r.Context(), res)
+			ctx = context.WithValue(ctx, verifiedKey{}, &verifiedRequest{v: v, in: in, res: res})
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }
