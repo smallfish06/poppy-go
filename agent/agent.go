@@ -604,7 +604,7 @@ func WithProtocolVersion(version string) SessionOption {
 // WithExtensions declares Poppy-Extensions sent on every request in the Session (§3.4).
 func WithExtensions(decls ...poppy.ExtensionDeclaration) SessionOption {
 	return func(s *Session) {
-		s.extensions = append([]poppy.ExtensionDeclaration(nil), decls...)
+		s.extensions = slices.Clone(decls)
 	}
 }
 

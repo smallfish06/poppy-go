@@ -475,7 +475,7 @@ func formatSFString(s string) string {
 	var b strings.Builder
 	b.Grow(len(s) + 2)
 	b.WriteByte('"')
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		c := s[i]
 		if c == '\\' || c == '"' {
 			b.WriteByte('\\')
@@ -580,7 +580,8 @@ func buildPublicURL(r *http.Request, publicBaseURL string) string {
 		scheme = r.URL.Scheme
 	} else if r.TLS == nil {
 		if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
-			scheme = strings.TrimSpace(strings.Split(proto, ",")[0])
+			first, _, _ := strings.Cut(proto, ",")
+			scheme = strings.TrimSpace(first)
 		} else {
 			scheme = "http"
 		}
@@ -640,15 +641,11 @@ func AccessTokenHash(accessToken string) string {
 // from an HTTP Authorization header.
 func ExtractAuthorizationToken(authHeader string) (scheme, token string, ok bool) {
 	trimmed := strings.TrimSpace(authHeader)
-	if trimmed == "" {
+	rawScheme, rest, found := strings.Cut(trimmed, " ")
+	if !found || rawScheme == "" {
 		return "", "", false
 	}
-	sp := strings.IndexByte(trimmed, ' ')
-	if sp <= 0 {
-		return "", "", false
-	}
-	rawScheme := trimmed[:sp]
-	tok := strings.TrimSpace(trimmed[sp+1:])
+	tok := strings.TrimSpace(rest)
 	if tok == "" || strings.ContainsAny(tok, " \t\r\n") {
 		return "", "", false
 	}
@@ -675,11 +672,8 @@ var urlSecretParamNames = map[string]struct{}{
 func HasURLSecret(rawURL, rawQuery string) bool {
 	q := rawQuery
 	if q == "" && rawURL != "" {
-		if idx := strings.IndexByte(rawURL, '?'); idx >= 0 {
-			q = rawURL[idx+1:]
-			if hash := strings.IndexByte(q, '#'); hash >= 0 {
-				q = q[:hash]
-			}
+		if _, after, ok := strings.Cut(rawURL, "?"); ok {
+			q, _, _ = strings.Cut(after, "#")
 		}
 	}
 	if q == "" {

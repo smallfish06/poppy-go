@@ -293,8 +293,7 @@ func Handler(verifier *session.Verifier, provider Provider) http.Handler {
 		}
 		resp, err := provider(r.Context(), sess)
 		if err != nil {
-			var pe *poppy.Error
-			if errors.As(err, &pe) {
+			if pe, ok := errors.AsType[*poppy.Error](err); ok {
 				pe.WriteJSON(w)
 				return
 			}
@@ -363,8 +362,7 @@ func FeedbackHandler(verifier *session.Verifier, receiver FeedbackReceiver) http
 		if receiver != nil {
 			alt, err = receiver(r.Context(), sess, report)
 			if err != nil {
-				var pe *poppy.Error
-				if errors.As(err, &pe) {
+				if pe, ok := errors.AsType[*poppy.Error](err); ok {
 					pe.WriteJSON(w)
 					return
 				}

@@ -323,8 +323,7 @@ func (h *Handler) ServeAuthorize(w http.ResponseWriter, r *http.Request) {
 	if h.OnAuthorize != nil {
 		accountID, scopes, err = h.OnAuthorize(r.Context(), sess)
 		if err != nil {
-			var pe *poppy.Error
-			if errors.As(err, &pe) {
+			if pe, ok := errors.AsType[*poppy.Error](err); ok {
 				pe.WriteJSON(w)
 				return
 			}

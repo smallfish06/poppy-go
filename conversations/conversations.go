@@ -501,12 +501,11 @@ func (m *MemoryStore) RequestHandoff(_ context.Context, owner Owner, convID, req
 	}
 	if c.state.Handoff != HandoffPending && c.state.Responder != ResponderHuman {
 		c.state.Handoff = HandoffPending
-		closed := c.state.Closed
 		m.appendEventLocked(c, Event{
 			Type:      EventTypeState,
 			Handoff:   c.state.Handoff,
 			Responder: c.state.Responder,
-			Closed:    &closed,
+			Closed:    new(c.state.Closed),
 		})
 	}
 	body, _ := json.Marshal(ConversationResponse{ConversationID: convID})
@@ -540,12 +539,11 @@ func (m *MemoryStore) CancelHandoff(_ context.Context, owner Owner, convID, reqI
 	}
 	if c.state.Handoff == HandoffPending {
 		c.state.Handoff = HandoffNone
-		closed := c.state.Closed
 		m.appendEventLocked(c, Event{
 			Type:      EventTypeState,
 			Handoff:   c.state.Handoff,
 			Responder: c.state.Responder,
-			Closed:    &closed,
+			Closed:    new(c.state.Closed),
 		})
 	}
 	body, _ := json.Marshal(ConversationResponse{ConversationID: convID})
@@ -579,12 +577,11 @@ func (m *MemoryStore) Close(_ context.Context, owner Owner, convID, reqID, actio
 		c.state.Closed = true
 		c.state.Working = false
 		c.state.Handoff = HandoffNone
-		closed := true
 		m.appendEventLocked(c, Event{
 			Type:      EventTypeState,
 			Handoff:   c.state.Handoff,
 			Responder: c.state.Responder,
-			Closed:    &closed,
+			Closed:    new(true),
 		})
 		if c.parentID != "" {
 			if parent, ok := m.convs[c.parentID]; ok {
@@ -640,11 +637,9 @@ func (m *MemoryStore) ReadEvents(_ context.Context, owner Owner, convID, cursor 
 
 	var respCursor *string
 	if len(out) > 0 {
-		lastID := out[len(out)-1].ID
-		respCursor = &lastID
+		respCursor = new(out[len(out)-1].ID)
 	} else if cursor != "" {
-		cCopy := cursor
-		respCursor = &cCopy
+		respCursor = new(cursor)
 	}
 	return &EventsResponse{
 		ConversationID: convID,
@@ -772,8 +767,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var err error
 		accountID, err = h.ResolveAccount(r.Context(), sess)
 		if err != nil {
-			var pe *poppy.Error
-			if errors.As(err, &pe) {
+			if pe, ok := errors.AsType[*poppy.Error](err); ok {
 				pe.WriteJSON(w)
 				return
 			}
@@ -792,7 +786,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rel := r.URL.Path
-	if h.BasePath != "" && strings.HasPrefix(rel, h.BasePath) {
+	if h.BasePath != "" {
 		rel = strings.TrimPrefix(rel, h.BasePath)
 	}
 	rel = strings.TrimRight(rel, "/")
@@ -1005,10 +999,7 @@ func (h *Handler) handleReadEvents(w http.ResponseWriter, r *http.Request, owner
 			poppy.InvalidRequest("wait must be a non-negative integer").WriteJSON(w)
 			return
 		}
-		waitDur = time.Duration(secs) * time.Second
-		if waitDur > h.maxWait() {
-			waitDur = h.maxWait()
-		}
+		waitDur = min(time.Duration(secs)*time.Second, h.maxWait())
 	}
 
 	limit := DefaultPageLimit
@@ -1152,9 +1143,9 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, owner Owner, 
 }
 
 func wantsSSE(accept string) bool {
-	for _, part := range strings.Split(accept, ",") {
-		media := strings.TrimSpace(strings.Split(part, ";")[0])
-		if strings.EqualFold(media, "text/event-stream") {
+	for part := range strings.SplitSeq(accept, ",") {
+		media, _, _ := strings.Cut(part, ";")
+		if strings.EqualFold(strings.TrimSpace(media), "text/event-stream") {
 			return true
 		}
 	}
@@ -1169,8 +1160,7 @@ func writeCachedResponse(w http.ResponseWriter, cached CachedResponse) {
 }
 
 func writeStoreError(w http.ResponseWriter, err error) {
-	var pe *poppy.Error
-	if errors.As(err, &pe) {
+	if pe, ok := errors.AsType[*poppy.Error](err); ok {
 		pe.WriteJSON(w)
 		return
 	}

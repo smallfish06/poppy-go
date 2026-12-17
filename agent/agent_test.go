@@ -1,7 +1,6 @@
 package agent_test
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -34,7 +33,7 @@ func TestDiscoverIssuerlessCompany(t *testing.T) {
 	defer srv.Close()
 
 	client := agent.NewDiscoveryClient(agent.WithHTTPClient(srv.Client()))
-	company, err := client.Discover(context.Background(), srv.URL)
+	company, err := client.Discover(t.Context(), srv.URL)
 	if err != nil {
 		t.Fatalf("Discover failed: %v", err)
 	}
@@ -89,7 +88,7 @@ func TestDiscoverCompanyWithOAuthIssuer(t *testing.T) {
 	defer srv.Close()
 
 	client := agent.NewDiscoveryClient(agent.WithHTTPClient(srv.Client()))
-	company, err := client.Discover(context.Background(), srv.URL)
+	company, err := client.Discover(t.Context(), srv.URL)
 	if err != nil {
 		t.Fatalf("Discover failed: %v", err)
 	}
@@ -131,7 +130,7 @@ func TestDiscoverRejectsUnclaimedProtectedResources(t *testing.T) {
 	defer srv.Close()
 
 	client := agent.NewDiscoveryClient(agent.WithHTTPClient(srv.Client()))
-	if _, err := client.Discover(context.Background(), srv.URL); err == nil {
+	if _, err := client.Discover(t.Context(), srv.URL); err == nil {
 		t.Fatal("expected discovery to reject issuer whose protected_resources omits domain")
 	}
 }

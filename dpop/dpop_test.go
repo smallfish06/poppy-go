@@ -1,7 +1,6 @@
 package dpop_test
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -59,7 +58,7 @@ func TestDPoPSignVerifyAndChecks(t *testing.T) {
 
 	// Wrong expected JKT (e.g. refresh token bound to another DPoP key) must fail.
 	freshProof, _ := signer.Sign(http.MethodPost, "https://auth.company.example/oauth/token", "", "")
-	if _, err := v.Verify(context.Background(), freshProof, http.MethodPost, "https://auth.company.example/oauth/token", dpop.VerifyOptions{
+	if _, err := v.Verify(t.Context(), freshProof, http.MethodPost, "https://auth.company.example/oauth/token", dpop.VerifyOptions{
 		ExpectedJKT: otherSigner.Thumbprint(),
 	}); err == nil {
 		t.Fatal("expected mismatched ExpectedJKT to fail")
@@ -67,7 +66,7 @@ func TestDPoPSignVerifyAndChecks(t *testing.T) {
 
 	// Wrong access token ath must fail.
 	resProof, _ := signer.Sign(http.MethodGet, target, "wrong_tok", "")
-	if _, err := v.Verify(context.Background(), resProof, http.MethodGet, target, dpop.VerifyOptions{
+	if _, err := v.Verify(t.Context(), resProof, http.MethodGet, target, dpop.VerifyOptions{
 		AccessToken: "tok_abc",
 	}); err == nil {
 		t.Fatal("expected mismatched ath to fail")
@@ -77,7 +76,7 @@ func TestDPoPSignVerifyAndChecks(t *testing.T) {
 	staleVerifier := &dpop.Verifier{
 		Now: func() time.Time { return time.Now().Add(5 * time.Minute) },
 	}
-	if _, err := staleVerifier.Verify(context.Background(), resProof, http.MethodGet, target, dpop.VerifyOptions{}); err == nil {
+	if _, err := staleVerifier.Verify(t.Context(), resProof, http.MethodGet, target, dpop.VerifyOptions{}); err == nil {
 		t.Fatal("expected stale DPoP proof to fail")
 	}
 }

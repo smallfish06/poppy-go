@@ -6,7 +6,7 @@
 
 Zero-dependency Go SDK for the **[Personal Agent Protocol (Poppy 1.0)](https://personalagentprotocol.org/)** covering the full Company (server) protocol surface — Discovery, Identity/OAuth, Sessions, DPoP, Tasks/Skills/Feedback, Browser Session Join, and Conversations (with long-polling and SSE) — plus a Personal Agent (client) SDK.
 
-Built exclusively on the Go standard library (`go 1.24+`) with no third-party JWT or HTTP framework dependencies. Works seamlessly with `net/http` as well as **Fiber v3**, **Gin**, **Echo**, or custom gateways via framework-neutral `poppy.RequestInput`.
+Built exclusively on the Go standard library (`go 1.27+`) with no third-party JWT or HTTP framework dependencies. Works seamlessly with `net/http` as well as **Fiber v3**, **Gin**, **Echo**, or custom gateways via framework-neutral `poppy.RequestInput`.
 
 ## Packages
 
@@ -108,11 +108,10 @@ convHandler := &conversations.Handler{
 	Verifier: verifier,
 	Store:    conversations.NewMemoryStore(), // plug Postgres/Redis Store in production
 	OnMessage: func(ctx context.Context, sess *session.Result, convID string, msg conversations.Message, reply conversations.ReplyFunc) {
-		text := "Here is your order status."
 		_ = reply(ctx, conversations.Message{
 			AsOfRequest: msg.ID,
 			Author:      conversations.Author{Type: conversations.AuthorTypeAgent, Name: "Support"},
-			Text:        &text,
+			Text:        new("Here is your order status."),
 		})
 	},
 }

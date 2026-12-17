@@ -309,14 +309,13 @@ func main() {
 		Verifier: sessVerifier,
 		Store:    conversations.NewMemoryStore(),
 		OnMessage: func(ctx context.Context, _ *session.Result, _ string, userMsg conversations.Message, reply conversations.ReplyFunc) {
-			txt := "Received your message."
 			_ = reply(ctx, conversations.Message{
 				AsOfRequest: userMsg.ID,
 				Author: conversations.Author{
 					Type: conversations.AuthorTypeAgent,
 					Name: "Example Support Agent",
 				},
-				Text: &txt,
+				Text: new("Received your message."),
 			})
 		},
 	}

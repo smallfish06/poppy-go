@@ -1,7 +1,6 @@
 package session_test
 
 import (
-	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -146,7 +145,7 @@ func TestSessionLifecycleES256AndPS384(t *testing.T) {
 			}
 
 			// 5. Ending session causes subsequent request to fail with session_ended.
-			if err := store.End(context.Background(), res1.ClientID, res1.SessionID); err != nil {
+			if err := store.End(t.Context(), res1.ClientID, res1.SessionID); err != nil {
 				t.Fatal(err)
 			}
 			req4 := httptest.NewRequest(http.MethodGet, "https://api.company.example/v1/items", nil)
@@ -442,7 +441,7 @@ func TestSessionAdversarialNegativeCases(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			v := makeVerifier()
-			_, perr := v.Verify(context.Background(), tc.build())
+			_, perr := v.Verify(t.Context(), tc.build())
 			if perr == nil {
 				t.Fatalf("expected error %s, got nil", tc.wantCode)
 			}
@@ -455,7 +454,7 @@ func TestSessionAdversarialNegativeCases(t *testing.T) {
 	// Same delegated key must NOT be allowed to sign for a second User ID (§5.2).
 	v := makeVerifier()
 	p1 := basePayload()
-	if _, perr := v.Verify(context.Background(), poppy.RequestInput{
+	if _, perr := v.Verify(t.Context(), poppy.RequestInput{
 		Method: "GET", URL: baseURL, VersionHeader: "1.0",
 		SessionHeader: signCustom(baseHeader(), p1, dk.PrivateKey),
 	}); perr != nil {
@@ -465,7 +464,7 @@ func TestSessionAdversarialNegativeCases(t *testing.T) {
 	p2["sid"] = "sid_different_1234567890123456"
 	p2["sub"] = "usr_2"
 	p2["jti"] = "jti_different_1234567890123456"
-	if _, perr := v.Verify(context.Background(), poppy.RequestInput{
+	if _, perr := v.Verify(t.Context(), poppy.RequestInput{
 		Method: "GET", URL: baseURL, VersionHeader: "1.0",
 		SessionHeader: signCustom(baseHeader(), p2, dk.PrivateKey),
 	}); perr == nil || perr.Code != poppy.CodeInvalidSession {

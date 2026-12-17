@@ -1,7 +1,6 @@
 package identity_test
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -101,7 +100,7 @@ func TestAssertionVerifierES256AndPS384AndNegativeCases(t *testing.T) {
 				"client_assertion_type": {poppy.ClientAssertionTypeJWTBearer},
 				"client_assertion":      {assertion},
 			}
-			verified, perr := v.VerifyFormRequest(context.Background(), form)
+			verified, perr := v.VerifyFormRequest(t.Context(), form)
 			if perr != nil {
 				t.Fatalf("VerifyFormRequest failed: %v", perr)
 			}
@@ -110,12 +109,12 @@ func TestAssertionVerifierES256AndPS384AndNegativeCases(t *testing.T) {
 			}
 
 			// Replay of identical jti must be rejected.
-			if _, perr := v.Verify(context.Background(), assertion); perr == nil || perr.Code != poppy.CodeInvalidClient {
+			if _, perr := v.Verify(t.Context(), assertion); perr == nil || perr.Code != poppy.CodeInvalidClient {
 				t.Fatalf("expected invalid_client on replay, got %v", perr)
 			}
 
 			// Redirecting client_id must be rejected by fetcher (§4.1).
-			if _, err := fetcher.FetchMetadata(context.Background(), srv.URL+"/redirect-agent.json"); err == nil {
+			if _, err := fetcher.FetchMetadata(t.Context(), srv.URL+"/redirect-agent.json"); err == nil {
 				t.Fatal("expected redirecting client_id to be rejected")
 			}
 
@@ -124,7 +123,7 @@ func TestAssertionVerifierES256AndPS384AndNegativeCases(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, perr := v.Verify(context.Background(), badAud); perr == nil {
+			if _, perr := v.Verify(t.Context(), badAud); perr == nil {
 				t.Fatal("expected token endpoint aud to be rejected")
 			}
 		})
@@ -152,7 +151,7 @@ func TestAssertionVerifierES256AndPS384AndNegativeCases(t *testing.T) {
 		map[string]any{"iss": ag.ClientMetadata().ClientID, "sub": ag.ClientMetadata().ClientID, "aud": []string{"https://auth.company.example"}, "iat": now.Unix(), "exp": now.Add(2 * time.Minute).Unix(), "jti": "jti-1234567890123456789012"},
 		ecKey,
 	)
-	if _, perr := v.Verify(context.Background(), arrTok); perr == nil {
+	if _, perr := v.Verify(t.Context(), arrTok); perr == nil {
 		t.Fatal("expected array aud to be rejected")
 	}
 
@@ -162,7 +161,7 @@ func TestAssertionVerifierES256AndPS384AndNegativeCases(t *testing.T) {
 		map[string]any{"iss": ag.ClientMetadata().ClientID, "sub": ag.ClientMetadata().ClientID, "aud": "https://auth.company.example", "iat": now.Unix(), "exp": now.Add(6 * time.Minute).Unix(), "jti": "jti-1234567890123456789013"},
 		ecKey,
 	)
-	if _, perr := v.Verify(context.Background(), longTok); perr == nil {
+	if _, perr := v.Verify(t.Context(), longTok); perr == nil {
 		t.Fatal("expected >5m client assertion to be rejected")
 	}
 
@@ -172,7 +171,7 @@ func TestAssertionVerifierES256AndPS384AndNegativeCases(t *testing.T) {
 		map[string]any{"iss": ag.ClientMetadata().ClientID, "sub": ag.ClientMetadata().ClientID, "aud": "https://auth.company.example", "iat": now.Unix(), "exp": now.Add(2 * time.Minute).Unix(), "jti": "jti-1234567890123456789014"},
 		ecKey,
 	)
-	if _, perr := v.Verify(context.Background(), wrongTyp); perr == nil {
+	if _, perr := v.Verify(t.Context(), wrongTyp); perr == nil {
 		t.Fatal("expected poppy-session+jwt typ to be rejected as client assertion")
 	}
 }

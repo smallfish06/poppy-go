@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -470,11 +471,7 @@ func (s *StaticFetcher) Register(meta *ClientMetadata, keys map[string]crypto.Pu
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.clients[meta.ClientID] = meta
-	copied := make(map[string]crypto.PublicKey, len(keys))
-	for k, v := range keys {
-		copied[k] = v
-	}
-	s.keys[meta.ClientID] = copied
+	s.keys[meta.ClientID] = maps.Clone(keys)
 }
 
 // FetchMetadata returns the registered metadata for clientID.
@@ -650,10 +647,7 @@ func (v *AssertionVerifier) Verify(ctx context.Context, rawAssertion string) (*V
 	if skew <= 0 {
 		skew = DefaultClockSkew
 	}
-	maxLife := v.MaxLifetime
-	if maxLife < DefaultMaxAssertionLifetime {
-		maxLife = DefaultMaxAssertionLifetime
-	}
+	maxLife := max(v.MaxLifetime, DefaultMaxAssertionLifetime)
 
 	iat := time.Unix(*claims.Iat, 0)
 	exp := time.Unix(*claims.Exp, 0)
@@ -689,10 +683,7 @@ func (v *AssertionVerifier) Verify(ctx context.Context, rawAssertion string) (*V
 	}
 
 	if v.Replay != nil {
-		ttl := exp.Add(skew).Sub(now)
-		if ttl < skew {
-			ttl = skew
-		}
+		ttl := max(exp.Add(skew).Sub(now), skew)
 		replayed, err := v.Replay.CheckAndRemember(ctx, "assertion:"+claims.Iss, claims.JTI, ttl)
 		if err != nil {
 			return nil, invalidClient("replay check failed", err)

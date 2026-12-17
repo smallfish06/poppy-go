@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 )
 
@@ -104,13 +105,7 @@ func (k *JWK) PublicKey() (crypto.PublicKey, error) {
 		return nil, fmt.Errorf("unsupported JWK use %q", k.Use)
 	}
 	if len(k.KeyOps) > 0 {
-		hasVerify := false
-		for _, op := range k.KeyOps {
-			if op == "verify" {
-				hasVerify = true
-				break
-			}
-		}
+		hasVerify := slices.Contains(k.KeyOps, "verify")
 		if !hasVerify {
 			return nil, errors.New("JWK key_ops does not allow verify")
 		}
@@ -300,13 +295,7 @@ func VerifySignature(tok *Token, pub crypto.PublicKey, allowedAlgs ...string) er
 	if tok == nil {
 		return errors.New("nil token")
 	}
-	allowed := false
-	for _, a := range allowedAlgs {
-		if tok.Header.Alg == a {
-			allowed = true
-			break
-		}
-	}
+	allowed := slices.Contains(allowedAlgs, tok.Header.Alg)
 	if !allowed {
 		return fmt.Errorf("disallowed JWT alg %q", tok.Header.Alg)
 	}
