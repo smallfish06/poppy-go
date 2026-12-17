@@ -277,7 +277,15 @@ func (s *Signer) Thumbprint() string {
 }
 
 // Sign creates a fresh DPoP proof JWT for method, targetURL, optional accessToken, and optional nonce.
+//
+// The proof's htm is method upper-cased. method must be an HTTP method token
+// (RFC 9110 §9.1), such as "GET" or "M-SEARCH": an empty method, or one with a
+// space, a control character or a non-ASCII byte, returns an error instead of
+// a proof that Verifier refuses. Pass "GET" for a request whose Method is empty.
 func (s *Signer) Sign(method, targetURL, accessToken, nonce string) (string, error) {
+	if !isToken(method) {
+		return "", fmt.Errorf("invalid DPoP method %q: htm must be an HTTP method token (RFC 9110 §9.1)", method)
+	}
 	htu, err := poppy.NormalizeHTU(targetURL)
 	if err != nil {
 		return "", err
@@ -313,6 +321,23 @@ func (s *Signer) Sign(method, targetURL, accessToken, nonce string) (string, err
 		payload.Ath = poppy.AccessTokenHash(accessToken)
 	}
 	return jws.Sign(header, payload, s.key)
+}
+
+// isToken reports whether s is an RFC 9110 §5.6.2 token: one or more tchar.
+func isToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') {
+			continue
+		}
+		if !strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c)) {
+			return false
+		}
+	}
+	return true
 }
 
 func randomID(nBytes int) (string, error) {
