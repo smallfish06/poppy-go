@@ -771,10 +771,17 @@ func (s *Session) SignRequest(req *http.Request) error {
 	if req == nil || req.URL == nil {
 		return errors.New("nil request or URL")
 	}
+	method := req.Method
+	if method == "" {
+		method = http.MethodGet // net/http sends an empty Method as GET
+	}
 	_, accessToken, _ := poppy.ExtractAuthorizationToken(req.Header.Get(poppy.HeaderAuthorization))
-	tok, err := s.SignSessionJWT(req.Method, req.URL.String(), accessToken)
+	tok, err := s.SignSessionJWT(method, req.URL.String(), accessToken)
 	if err != nil {
 		return err
+	}
+	if req.Header == nil {
+		req.Header = make(http.Header)
 	}
 	req.Header.Set(poppy.HeaderSession, tok)
 	req.Header.Set(poppy.HeaderVersion, s.version)

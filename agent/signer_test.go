@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -459,21 +460,28 @@ func TestSessionSignRequest(t *testing.T) {
 	}
 }
 
-// The JWTs SignRequest makes for the standard methods are accepted by the SDK's
-// own session.Verifier for that request.
-func TestSessionSignRequestVerifies(t *testing.T) {
-	now := time.Unix(1_800_000_000, 0)
-	ag := newTestAgent(t, testConfig(nil, func() time.Time { return now }))
+// newSessionVerifier returns a session.Verifier for "https://company.example" that
+// knows ag's root key, as a Company that resolved ag's client_id would.
+func newSessionVerifier(t *testing.T, ag *agent.Agent, now time.Time) *session.Verifier {
+	t.Helper()
 	fetcher := identity.NewStaticFetcher()
 	meta := ag.ClientMetadata()
 	fetcher.Register(&meta, map[string]crypto.PublicKey{ag.RootKid(): rootPublicKey(t, ag)})
-	v := &session.Verifier{
+	return &session.Verifier{
 		Audience:      "https://company.example",
 		PublicBaseURL: "https://api.company.example",
 		Fetcher:       fetcher,
 		Store:         session.NewMemoryStore(),
 		Now:           func() time.Time { return now },
 	}
+}
+
+// The JWTs SignRequest makes for the standard methods are accepted by the SDK's
+// own session.Verifier for that request.
+func TestSessionSignRequestVerifies(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	ag := newTestAgent(t, testConfig(nil, func() time.Time { return now }))
+	v := newSessionVerifier(t, ag, now)
 	sess, err := ag.NewSession("https://company.example", "usr_1")
 	if err != nil {
 		t.Fatal(err)
@@ -491,6 +499,48 @@ func TestSessionSignRequestVerifies(t *testing.T) {
 		if res.UserID != "usr_1" || res.SessionID != sess.SessionID() {
 			t.Fatalf("%s: verified result = %+v", m, res)
 		}
+	}
+}
+
+// SignRequest takes a hand-built *http.Request as net/http does: an empty Method
+// means GET (a Session JWT with an empty htm is refused by every Company), and a
+// nil Header is allowed.
+func TestSessionSignRequestZeroValueFields(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	ag := newTestAgent(t, testConfig(nil, func() time.Time { return now }))
+	v := newSessionVerifier(t, ag, now)
+	sess, err := ag.NewSession("https://company.example", "usr_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const target = "https://api.company.example/v1/items"
+	u, err := url.Parse(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		req  *http.Request
+	}{
+		{"empty Method is GET", &http.Request{URL: u, Header: make(http.Header)}},
+		{"nil Header", &http.Request{Method: http.MethodGet, URL: u}},
+		{"empty Method and nil Header", &http.Request{URL: u}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := sess.SignRequest(tc.req); err != nil {
+				t.Fatalf("SignRequest: %v", err)
+			}
+			claims, _ := verifySessionJWT(t, tc.req.Header.Get(poppy.HeaderSession))
+			if claims.HTM != http.MethodGet {
+				t.Fatalf("htm = %q, want %q", claims.HTM, http.MethodGet)
+			}
+			// The Company sees the GET request the client sends.
+			received := httptest.NewRequest(http.MethodGet, target, nil)
+			received.Header = tc.req.Header.Clone()
+			if _, err := v.VerifyRequest(received); err != nil {
+				t.Fatalf("session.Verifier rejected the request: %v", err)
+			}
+		})
 	}
 }
 
