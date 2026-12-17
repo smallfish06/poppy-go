@@ -1,0 +1,521 @@
+package session_test
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/smallfish06/poppy-go"
+	"github.com/smallfish06/poppy-go/agent"
+	"github.com/smallfish06/poppy-go/identity"
+	"github.com/smallfish06/poppy-go/internal/jws"
+	"github.com/smallfish06/poppy-go/session"
+)
+
+func setupStaticAgent(t *testing.T, rootKey any, now time.Time) (*agent.Agent, *identity.StaticFetcher) {
+	t.Helper()
+	cfg := agent.Config{
+		ClientID:     "https://agent.example/agent.json",
+		ClientName:   "Personal Agent",
+		JWKSURI:      "https://agent.example/jwks.json",
+		RedirectURIs: []string{"https://agent.example/cb"},
+		Now:          func() time.Time { return now },
+	}
+	switch k := rootKey.(type) {
+	case *ecdsa.PrivateKey:
+		cfg.RootKey = k
+	case *rsa.PrivateKey:
+		cfg.RootKey = k
+	}
+	ag, err := agent.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := ag.ClientMetadata()
+	jwks := ag.JWKS()
+	pub, err := jwks.Keys[0].PublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetcher := identity.NewStaticFetcher()
+	fetcher.Register(&meta, map[string]crypto.PublicKey{ag.RootKid(): pub})
+	return ag, fetcher
+}
+
+func TestSessionLifecycleES256AndPS384(t *testing.T) {
+	now := time.Unix(1790900000, 0)
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		rootKey any
+		wantAlg string
+	}{
+		{"ES256-root", nil, "ES256"},
+		{"PS384-root", rsaKey, "PS384"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ag, fetcher := setupStaticAgent(t, tc.rootKey, now)
+			store := session.NewMemoryStore()
+			store.Now = func() time.Time { return now }
+			replay := identity.NewMemoryReplayStore()
+			replay.Now = func() time.Time { return now }
+
+			v := &session.Verifier{
+				Audience:          "https://company.example",
+				SupportedVersions: []string{"1.0"},
+				PublicBaseURL:     "https://api.company.example",
+				Fetcher:           fetcher,
+				Store:             store,
+				Replay:            replay,
+				Now:               func() time.Time { return now },
+			}
+
+			sess, err := ag.NewSession(
+				"https://company.example",
+				"usr_pairwise_1",
+				agent.WithAgentID("agt_1"),
+				agent.WithExtensions(poppy.ExtensionDeclaration{Name: "operations", Version: "1"}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// 1. Start signed-out session.
+			req1 := httptest.NewRequest(http.MethodGet, "https://api.company.example/v1/items?limit=10", nil)
+			if err := sess.SignRequest(req1); err != nil {
+				t.Fatal(err)
+			}
+			res1, perr := v.VerifyRequest(req1)
+			if perr != nil {
+				t.Fatalf("start session failed: %v", perr)
+			}
+			if !res1.NewSession || res1.UserID != "usr_pairwise_1" || res1.AgentID != "agt_1" || res1.DelegationAlg != tc.wantAlg {
+				t.Fatalf("unexpected res1: %+v", res1)
+			}
+			if len(res1.Extensions) != 1 || res1.Extensions[0].Name != "operations" {
+				t.Fatalf("unexpected extensions: %+v", res1.Extensions)
+			}
+
+			// 2. Continue same session with fresh JWT.
+			req2 := httptest.NewRequest(http.MethodPost, "https://api.company.example/v1/items", nil)
+			if err := sess.SignRequest(req2); err != nil {
+				t.Fatal(err)
+			}
+			res2, perr := v.VerifyRequest(req2)
+			if perr != nil {
+				t.Fatalf("continue session failed: %v", perr)
+			}
+			if res2.NewSession || res2.SessionID != res1.SessionID {
+				t.Fatalf("expected continued session, got %+v", res2)
+			}
+
+			// 3. Rotate delegated key on same session + attach Bearer access token (ath bound).
+			if err := sess.RotateDelegatedKey(); err != nil {
+				t.Fatal(err)
+			}
+			req3 := httptest.NewRequest(http.MethodGet, "https://api.company.example/v1/items", nil)
+			req3.Header.Set(poppy.HeaderAuthorization, "Bearer access_tok_xyz")
+			if err := sess.SignRequest(req3); err != nil {
+				t.Fatal(err)
+			}
+			res3, perr := v.VerifyRequest(req3)
+			if perr != nil {
+				t.Fatalf("rotated key + Bearer token failed: %v", perr)
+			}
+			if res3.DelegatedKeyKid == res1.DelegatedKeyKid {
+				t.Fatal("expected rotated delegated key kid")
+			}
+			if res3.AccessToken != "access_tok_xyz" || res3.AuthScheme != "Bearer" {
+				t.Fatalf("unexpected access token extraction: %+v", res3)
+			}
+
+			// 4. Replay of exact req3 Session JWT must fail.
+			if _, perr := v.VerifyRequest(req3); perr == nil || perr.Code != poppy.CodeInvalidSession {
+				t.Fatalf("expected invalid_session on replay, got %v", perr)
+			}
+
+			// 5. Ending session causes subsequent request to fail with session_ended.
+			if err := store.End(context.Background(), res1.ClientID, res1.SessionID); err != nil {
+				t.Fatal(err)
+			}
+			req4 := httptest.NewRequest(http.MethodGet, "https://api.company.example/v1/items", nil)
+			if err := sess.SignRequest(req4); err != nil {
+				t.Fatal(err)
+			}
+			if _, perr := v.VerifyRequest(req4); perr == nil || perr.Code != poppy.CodeSessionEnded {
+				t.Fatalf("expected session_ended, got %v", perr)
+			}
+		})
+	}
+}
+
+func TestSessionAdversarialNegativeCases(t *testing.T) {
+	now := time.Unix(1790900000, 0)
+	rootKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	strangerKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ag, fetcher := setupStaticAgent(t, rootKey, now)
+
+	dk, err := ag.NewDelegatedKey(time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validSID := "sid_1234567890123456789012"
+	baseURL := "https://api.company.example/v1/orders"
+
+	signCustom := func(hdr map[string]any, payload map[string]any, key *ecdsa.PrivateKey) string {
+		tok, err := jws.Sign(hdr, payload, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	baseHeader := func() map[string]any {
+		return map[string]any{
+			"typ":       poppy.TypSessionJWT,
+			"alg":       "ES256",
+			"kid":       dk.Thumbprint,
+			"poppy_dlg": dk.Delegation,
+		}
+	}
+	basePayload := func() map[string]any {
+		return map[string]any{
+			"iss": ag.ClientMetadata().ClientID,
+			"aud": "https://company.example",
+			"sid": validSID,
+			"sub": "usr_1",
+			"htm": "GET",
+			"htu": baseURL,
+			"iat": now.Unix(),
+			"jti": "jti_1234567890123456789012",
+		}
+	}
+
+	makeVerifier := func() *session.Verifier {
+		st := session.NewMemoryStore()
+		st.Now = func() time.Time { return now }
+		return &session.Verifier{
+			Audience:          "https://company.example",
+			SupportedVersions: []string{"1.0"},
+			Fetcher:           fetcher,
+			Store:             st,
+			Now:               func() time.Time { return now },
+		}
+	}
+
+	// Build adversarial delegations.
+	expiredDlg := signCustom(
+		map[string]any{"alg": "ES256", "typ": poppy.TypDelegationJWT, "kid": ag.RootKid()},
+		map[string]any{"iss": ag.ClientMetadata().ClientID, "cnf": map[string]any{"jwk": dk.PublicJWK}, "iat": now.Add(-2 * time.Hour).Unix(), "exp": now.Add(-time.Hour).Unix(), "jti": "dlg_1234567890123456789012"},
+		rootKey,
+	)
+	over24hDlg := signCustom(
+		map[string]any{"alg": "ES256", "typ": poppy.TypDelegationJWT, "kid": ag.RootKid()},
+		map[string]any{"iss": ag.ClientMetadata().ClientID, "cnf": map[string]any{"jwk": dk.PublicJWK}, "iat": now.Unix(), "exp": now.Add(25 * time.Hour).Unix(), "jti": "dlg_1234567890123456789013"},
+		rootKey,
+	)
+	wrongTypDlg := signCustom(
+		map[string]any{"alg": "ES256", "typ": "JWT", "kid": ag.RootKid()},
+		map[string]any{"iss": ag.ClientMetadata().ClientID, "cnf": map[string]any{"jwk": dk.PublicJWK}, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix(), "jti": "dlg_1234567890123456789014"},
+		rootKey,
+	)
+	wrongIssDlg := signCustom(
+		map[string]any{"alg": "ES256", "typ": poppy.TypDelegationJWT, "kid": ag.RootKid()},
+		map[string]any{"iss": "https://other.example/agent.json", "cnf": map[string]any{"jwk": dk.PublicJWK}, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix(), "jti": "dlg_1234567890123456789015"},
+		rootKey,
+	)
+	strangerSignedDlg := signCustom(
+		map[string]any{"alg": "ES256", "typ": poppy.TypDelegationJWT, "kid": ag.RootKid()},
+		map[string]any{"iss": ag.ClientMetadata().ClientID, "cnf": map[string]any{"jwk": dk.PublicJWK}, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix(), "jti": "dlg_1234567890123456789016"},
+		strangerKey,
+	)
+	withSubDlg := signCustom(
+		map[string]any{"alg": "ES256", "typ": poppy.TypDelegationJWT, "kid": ag.RootKid()},
+		map[string]any{"iss": ag.ClientMetadata().ClientID, "sub": "usr_1", "cnf": map[string]any{"jwk": dk.PublicJWK}, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix(), "jti": "dlg_1234567890123456789017"},
+		rootKey,
+	)
+
+	cases := []struct {
+		name     string
+		build    func() poppy.RequestInput
+		wantCode string
+	}{
+		{
+			name: "missing session header",
+			build: func() poppy.RequestInput {
+				return poppy.RequestInput{Method: "GET", URL: baseURL}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "missing version header",
+			build: func() poppy.RequestInput {
+				return poppy.RequestInput{Method: "GET", URL: baseURL, SessionHeader: signCustom(baseHeader(), basePayload(), dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeVersionUnsupported,
+		},
+		{
+			name: "unsupported version header",
+			build: func() poppy.RequestInput {
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "0.0", SessionHeader: signCustom(baseHeader(), basePayload(), dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeVersionUnsupported,
+		},
+		{
+			name: "wrong typ",
+			build: func() poppy.RequestInput {
+				h := baseHeader()
+				h["typ"] = "JWT"
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(h, basePayload(), dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "signed with stranger key",
+			build: func() poppy.RequestInput {
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(baseHeader(), basePayload(), strangerKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "kid thumbprint mismatch",
+			build: func() poppy.RequestInput {
+				h := baseHeader()
+				h["kid"] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(h, basePayload(), dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "without delegation signed by root key",
+			build: func() poppy.RequestInput {
+				h := baseHeader()
+				delete(h, "poppy_dlg")
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(h, basePayload(), rootKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "delegation expired",
+			build: func() poppy.RequestInput {
+				h := baseHeader()
+				h["poppy_dlg"] = expiredDlg
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(h, basePayload(), dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "delegation lifetime > 24h",
+			build: func() poppy.RequestInput {
+				h := baseHeader()
+				h["poppy_dlg"] = over24hDlg
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(h, basePayload(), dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "delegation wrong typ",
+			build: func() poppy.RequestInput {
+				h := baseHeader()
+				h["poppy_dlg"] = wrongTypDlg
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(h, basePayload(), dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "delegation wrong iss",
+			build: func() poppy.RequestInput {
+				h := baseHeader()
+				h["poppy_dlg"] = wrongIssDlg
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(h, basePayload(), dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "delegation signed by stranger",
+			build: func() poppy.RequestInput {
+				h := baseHeader()
+				h["poppy_dlg"] = strangerSignedDlg
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(h, basePayload(), dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "delegation has forbidden sub claim",
+			build: func() poppy.RequestInput {
+				h := baseHeader()
+				h["poppy_dlg"] = withSubDlg
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(h, basePayload(), dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "missing sub",
+			build: func() poppy.RequestInput {
+				p := basePayload()
+				delete(p, "sub")
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(baseHeader(), p, dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "wrong aud",
+			build: func() poppy.RequestInput {
+				p := basePayload()
+				p["aud"] = "https://other.example"
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(baseHeader(), p, dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "array aud",
+			build: func() poppy.RequestInput {
+				p := basePayload()
+				p["aud"] = []string{"https://company.example"}
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(baseHeader(), p, dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "htm mismatch",
+			build: func() poppy.RequestInput {
+				p := basePayload()
+				p["htm"] = "POST"
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(baseHeader(), p, dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "htu mismatch",
+			build: func() poppy.RequestInput {
+				p := basePayload()
+				p["htu"] = "https://api.company.example/v1/other"
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(baseHeader(), p, dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "stale iat",
+			build: func() poppy.RequestInput {
+				p := basePayload()
+				p["iat"] = now.Add(-time.Hour).Unix()
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(baseHeader(), p, dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "ath present without access token",
+			build: func() poppy.RequestInput {
+				p := basePayload()
+				p["ath"] = poppy.AccessTokenHash("unused")
+				return poppy.RequestInput{Method: "GET", URL: baseURL, VersionHeader: "1.0", SessionHeader: signCustom(baseHeader(), p, dk.PrivateKey)}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+		{
+			name: "access token with wrong ath",
+			build: func() poppy.RequestInput {
+				p := basePayload()
+				p["ath"] = poppy.AccessTokenHash("other-token")
+				return poppy.RequestInput{
+					Method:              "GET",
+					URL:                 baseURL,
+					VersionHeader:       "1.0",
+					AuthorizationHeader: "Bearer real-token",
+					SessionHeader:       signCustom(baseHeader(), p, dk.PrivateKey),
+				}
+			},
+			wantCode: poppy.CodeInvalidSession,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := makeVerifier()
+			_, perr := v.Verify(context.Background(), tc.build())
+			if perr == nil {
+				t.Fatalf("expected error %s, got nil", tc.wantCode)
+			}
+			if perr.Code != tc.wantCode {
+				t.Fatalf("got code %q (%s), want %q", perr.Code, perr.Description, tc.wantCode)
+			}
+		})
+	}
+
+	// Same delegated key must NOT be allowed to sign for a second User ID (§5.2).
+	v := makeVerifier()
+	p1 := basePayload()
+	if _, perr := v.Verify(context.Background(), poppy.RequestInput{
+		Method: "GET", URL: baseURL, VersionHeader: "1.0",
+		SessionHeader: signCustom(baseHeader(), p1, dk.PrivateKey),
+	}); perr != nil {
+		t.Fatalf("first user failed: %v", perr)
+	}
+	p2 := basePayload()
+	p2["sid"] = "sid_different_1234567890123456"
+	p2["sub"] = "usr_2"
+	p2["jti"] = "jti_different_1234567890123456"
+	if _, perr := v.Verify(context.Background(), poppy.RequestInput{
+		Method: "GET", URL: baseURL, VersionHeader: "1.0",
+		SessionHeader: signCustom(baseHeader(), p2, dk.PrivateKey),
+	}); perr == nil || perr.Code != poppy.CodeInvalidSession {
+		t.Fatalf("expected delegated key cross-user rejection, got %v", perr)
+	}
+}
+
+func TestSessionMiddlewareRequiredAndOptional(t *testing.T) {
+	now := time.Unix(1790900000, 0)
+	ag, fetcher := setupStaticAgent(t, nil, now)
+	v := &session.Verifier{
+		Audience:      "https://company.example",
+		PublicBaseURL: "https://api.company.example",
+		Fetcher:       fetcher,
+		Store:         session.NewMemoryStore(),
+		Now:           func() time.Time { return now },
+	}
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if res, ok := session.FromContext(r.Context()); ok {
+			w.Header().Set("X-User", res.UserID)
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// Optional mode lets non-Poppy requests through.
+	optWrapped := v.Middleware(session.WithOptional(true))(handler)
+	rec := httptest.NewRecorder()
+	optWrapped.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://api.company.example/v1/public", nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("X-User") != "" {
+		t.Fatalf("optional pass-through failed: status=%d user=%q", rec.Code, rec.Header().Get("X-User"))
+	}
+
+	// Required mode rejects missing session with 400 invalid_session.
+	reqWrapped := v.Middleware()(handler)
+	rec2 := httptest.NewRecorder()
+	reqWrapped.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "https://api.company.example/v1/private", nil))
+	if rec2.Code != http.StatusBadRequest {
+		t.Fatalf("required missing header status=%d, want 400", rec2.Code)
+	}
+
+	// Required mode succeeds with signed Poppy request.
+	sess, _ := ag.NewSession("https://company.example", "usr_mw")
+	r := httptest.NewRequest(http.MethodGet, "https://api.company.example/v1/private", nil)
+	if err := sess.SignRequest(r); err != nil {
+		t.Fatal(err)
+	}
+	rec3 := httptest.NewRecorder()
+	reqWrapped.ServeHTTP(rec3, r)
+	if rec3.Code != http.StatusOK || rec3.Header().Get("X-User") != "usr_mw" {
+		t.Fatalf("middleware signed request failed: status=%d user=%q", rec3.Code, rec3.Header().Get("X-User"))
+	}
+}

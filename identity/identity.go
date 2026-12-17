@@ -1,0 +1,762 @@
+// Package identity implements Poppy 1.0 Personal Agent identity resolution
+// (Client ID Metadata Documents / CIMD and JWKS with SSRF protections),
+// RFC 7523 private_key_jwt client assertion verification, and pluggable JTI
+// replay protection.
+package identity
+
+import (
+	"context"
+	"crypto"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/smallfish06/poppy-go"
+	"github.com/smallfish06/poppy-go/internal/jws"
+)
+
+const (
+	// DefaultCacheTTL is the default cache duration for CIMD and JWKS documents.
+	DefaultCacheTTL = 5 * time.Minute
+
+	// DefaultMaxBodyBytes bounds fetched client metadata and JWKS documents.
+	DefaultMaxBodyBytes int64 = 64 * 1024
+
+	// DefaultHTTPTimeout is the default timeout for agent metadata fetches.
+	DefaultHTTPTimeout = 5 * time.Second
+
+	// DefaultMaxAssertionLifetime is Poppy §4.1's maximum client assertion lifetime (5 minutes).
+	DefaultMaxAssertionLifetime = 5 * time.Minute
+
+	// DefaultClockSkew is the default clock skew allowance for iat/exp checks.
+	DefaultClockSkew = 30 * time.Second
+
+	// DefaultMinRefreshInterval throttles forced JWKS refreshes on unknown kid.
+	DefaultMinRefreshInterval = 15 * time.Second
+)
+
+// JWK is a public JSON Web Key (EC P-256 or RSA 2048-4096).
+type JWK = jws.JWK
+
+// JWKS is a JSON Web Key Set.
+type JWKS = jws.JWKS
+
+// Thumbprint computes the RFC 7638 SHA-256 thumbprint of a public JWK.
+func Thumbprint(k *JWK) (string, error) {
+	return jws.Thumbprint(k)
+}
+
+// JWKFromPublicKey builds a public JWK from an *ecdsa.PublicKey (P-256) or *rsa.PublicKey (2048-4096).
+func JWKFromPublicKey(pub crypto.PublicKey, kid string) (JWK, error) {
+	return jws.FromPublicKey(pub, kid)
+}
+
+// ClientMetadata represents a Personal Agent's CIMD document (client-metadata.schema.json, Poppy §4.1).
+type ClientMetadata struct {
+	ClientID                string   `json:"client_id"`
+	ClientName              string   `json:"client_name"`
+	LogoURI                 string   `json:"logo_uri,omitempty"`
+	JWKSURI                 string   `json:"jwks_uri"`
+	RedirectURIs            []string `json:"redirect_uris"`
+	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+}
+
+var loopbackRedirectRE = regexp.MustCompile(`^http://(127\.0\.0\.1|\[::1\])(:[0-9]+)?([/?#]|$)`)
+
+// Validate verifies the client metadata document against Poppy §4.1 and client-metadata.schema.json.
+func (m *ClientMetadata) Validate(expectedClientID string) error {
+	if m == nil {
+		return errors.New("client metadata is nil")
+	}
+	if m.ClientID == "" || m.ClientID != expectedClientID {
+		return fmt.Errorf("client_id %q does not match fetched URL %q", m.ClientID, expectedClientID)
+	}
+	cidURL, err := parseStrictHTTPSURL(m.ClientID)
+	if err != nil {
+		return fmt.Errorf("client_id: %w", err)
+	}
+	if strings.TrimSpace(m.ClientName) == "" {
+		return errors.New("client_name is required")
+	}
+	if m.TokenEndpointAuthMethod != "private_key_jwt" {
+		return fmt.Errorf("token_endpoint_auth_method must be private_key_jwt, got %q", m.TokenEndpointAuthMethod)
+	}
+	if m.LogoURI != "" {
+		if _, err := parseStrictHTTPSURL(m.LogoURI); err != nil {
+			return fmt.Errorf("logo_uri: %w", err)
+		}
+	}
+	jwksURL, err := parseStrictHTTPSURL(m.JWKSURI)
+	if err != nil {
+		return fmt.Errorf("jwks_uri: %w", err)
+	}
+	if !strings.EqualFold(jwksURL.Host, cidURL.Host) {
+		return fmt.Errorf("jwks_uri host %q must match client_id host %q", jwksURL.Host, cidURL.Host)
+	}
+	if m.RedirectURIs == nil {
+		return errors.New("redirect_uris is required")
+	}
+	for i, ru := range m.RedirectURIs {
+		if loopbackRedirectRE.MatchString(ru) {
+			continue
+		}
+		parsed, err := parseStrictHTTPSURL(ru)
+		if err != nil {
+			return fmt.Errorf("redirect_uris[%d]: %w", i, err)
+		}
+		if !strings.EqualFold(parsed.Host, cidURL.Host) {
+			return fmt.Errorf("redirect_uris[%d] host %q must match client_id host %q", i, parsed.Host, cidURL.Host)
+		}
+	}
+	return nil
+}
+
+// Fetcher resolves a Personal Agent's ClientMetadata and signing public keys.
+type Fetcher interface {
+	FetchMetadata(ctx context.Context, clientID string) (*ClientMetadata, error)
+	FetchKey(ctx context.Context, clientID, kid string) (crypto.PublicKey, *ClientMetadata, error)
+}
+
+// FetcherOption configures HTTPFetcher.
+type FetcherOption func(*HTTPFetcher)
+
+// WithHTTPClient supplies a custom *http.Client for fetching CIMD and JWKS documents.
+// Note: when supplying a custom client, Redirect checking is still enforced per request
+// unless overridden by cloning the client's transport.
+func WithHTTPClient(c *http.Client) FetcherOption {
+	return func(f *HTTPFetcher) {
+		if c != nil {
+			f.transport = c.Transport
+			if c.Timeout > 0 {
+				f.timeout = c.Timeout
+			}
+		}
+	}
+}
+
+// WithCacheTTL sets the cache TTL for fetched CIMD and JWKS documents.
+func WithCacheTTL(ttl time.Duration) FetcherOption {
+	return func(f *HTTPFetcher) {
+		if ttl >= 0 {
+			f.cacheTTL = ttl
+		}
+	}
+}
+
+// WithAllowPrivateIPs allows connecting to loopback, private, and link-local IP addresses.
+// Intended ONLY for local integration tests (Poppy §3 forbids private destinations in production).
+func WithAllowPrivateIPs(allow bool) FetcherOption {
+	return func(f *HTTPFetcher) {
+		f.allowPrivateIPs = allow
+	}
+}
+
+// WithMaxBodyBytes limits response body size for metadata and JWKS fetches.
+func WithMaxBodyBytes(n int64) FetcherOption {
+	return func(f *HTTPFetcher) {
+		if n > 0 {
+			f.maxBodyBytes = n
+		}
+	}
+}
+
+// WithUserAgent sets the User-Agent header sent when fetching agent metadata.
+func WithUserAgent(ua string) FetcherOption {
+	return func(f *HTTPFetcher) {
+		f.userAgent = ua
+	}
+}
+
+type cachedMetadata struct {
+	meta      *ClientMetadata
+	expiresAt time.Time
+}
+
+type cachedJWKS struct {
+	keys      map[string]crypto.PublicKey
+	fetchedAt time.Time
+	expiresAt time.Time
+}
+
+// HTTPFetcher resolves and caches Personal Agent CIMD documents and JWKS key sets
+// with SSRF-safe public-IP dialing and strict HTTPS/redirect rules (Poppy §3, §4.1).
+type HTTPFetcher struct {
+	transport          http.RoundTripper
+	timeout            time.Duration
+	cacheTTL           time.Duration
+	maxBodyBytes       int64
+	allowPrivateIPs    bool
+	userAgent          string
+	minRefreshInterval time.Duration
+	now                func() time.Time
+
+	mu        sync.RWMutex
+	metaCache map[string]cachedMetadata
+	jwksCache map[string]cachedJWKS
+}
+
+// NewHTTPFetcher constructs a production-safe CIMD & JWKS fetcher.
+func NewHTTPFetcher(opts ...FetcherOption) *HTTPFetcher {
+	f := &HTTPFetcher{
+		timeout:            DefaultHTTPTimeout,
+		cacheTTL:           DefaultCacheTTL,
+		maxBodyBytes:       DefaultMaxBodyBytes,
+		userAgent:          "poppy-go/1.0",
+		minRefreshInterval: DefaultMinRefreshInterval,
+		now:                time.Now,
+		metaCache:          make(map[string]cachedMetadata),
+		jwksCache:          make(map[string]cachedJWKS),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(f)
+		}
+	}
+	if f.transport == nil {
+		f.transport = NewSafeTransport(f.allowPrivateIPs)
+	}
+	return f
+}
+
+// NewSafeTransport returns an *http.Transport whose DialContext verifies that every
+// resolved IP address is globally routable (blocking loopback, private, link-local,
+// multicast, and unspecified addresses per Poppy §3) unless allowPrivateIPs is true.
+func NewSafeTransport(allowPrivateIPs bool) *http.Transport {
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if allowPrivateIPs {
+		tr.DialContext = dialer.DialContext
+		return tr
+	}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid address %q: %w", addr, err)
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			if !IsPublicIP(ip) {
+				return nil, fmt.Errorf("refusing connection to non-public IP %s", ip)
+			}
+			return dialer.DialContext(ctx, network, addr)
+		}
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, fmt.Errorf("resolve %q: %w", host, err)
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("no IP addresses resolved for %q", host)
+		}
+		var lastErr error
+		for _, ip := range ips {
+			if !IsPublicIP(ip) {
+				return nil, fmt.Errorf("host %q resolved to non-public IP %s", host, ip)
+			}
+		}
+		for _, ip := range ips {
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}
+	return tr
+}
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// IsPublicIP reports whether ip is a publicly routable unicast address.
+func IsPublicIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || ip.IsInterfaceLocalMulticast() {
+		return false
+	}
+	if ip.Is4() && cgnatPrefix.Contains(ip) {
+		return false
+	}
+	return true
+}
+
+// FetchMetadata fetches and validates the Personal Agent's CIMD document without following redirects (§4.1).
+func (f *HTTPFetcher) FetchMetadata(ctx context.Context, clientID string) (*ClientMetadata, error) {
+	if _, err := parseStrictHTTPSURL(clientID); err != nil {
+		return nil, fmt.Errorf("invalid client_id: %w", err)
+	}
+	now := f.now()
+	if f.cacheTTL > 0 {
+		f.mu.RLock()
+		entry, ok := f.metaCache[clientID]
+		f.mu.RUnlock()
+		if ok && now.Before(entry.expiresAt) {
+			return entry.meta, nil
+		}
+	}
+
+	client := &http.Client{
+		Transport: f.transport,
+		Timeout:   f.timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("client_id metadata document must not redirect")
+		},
+	}
+	body, err := f.doGet(ctx, client, clientID)
+	if err != nil {
+		return nil, fmt.Errorf("fetch client metadata %q: %w", clientID, err)
+	}
+	var meta ClientMetadata
+	if err := json.Unmarshal(body, &meta); err != nil {
+		return nil, fmt.Errorf("decode client metadata %q: %w", clientID, err)
+	}
+	if err := meta.Validate(clientID); err != nil {
+		return nil, fmt.Errorf("validate client metadata %q: %w", clientID, err)
+	}
+	if f.cacheTTL > 0 {
+		f.mu.Lock()
+		f.metaCache[clientID] = cachedMetadata{meta: &meta, expiresAt: now.Add(f.cacheTTL)}
+		f.mu.Unlock()
+	}
+	return &meta, nil
+}
+
+// FetchKey resolves the public key identified by kid from the Personal Agent's verified jwks_uri.
+// If kid is absent from a cached JWKS, it performs a rate-limited refresh once.
+func (f *HTTPFetcher) FetchKey(ctx context.Context, clientID, kid string) (crypto.PublicKey, *ClientMetadata, error) {
+	if strings.TrimSpace(kid) == "" {
+		return nil, nil, errors.New("kid is required")
+	}
+	meta, err := f.FetchMetadata(ctx, clientID)
+	if err != nil {
+		return nil, nil, err
+	}
+	key, err := f.lookupJWKSKey(ctx, meta.JWKSURI, kid, false)
+	if err == nil {
+		return key, meta, nil
+	}
+	// Key rotation: retry once with forced refresh if outside refresh throttle window.
+	key, refreshErr := f.lookupJWKSKey(ctx, meta.JWKSURI, kid, true)
+	if refreshErr != nil {
+		return nil, meta, err
+	}
+	return key, meta, nil
+}
+
+func (f *HTTPFetcher) lookupJWKSKey(ctx context.Context, jwksURI, kid string, forceRefresh bool) (crypto.PublicKey, error) {
+	now := f.now()
+	f.mu.RLock()
+	entry, ok := f.jwksCache[jwksURI]
+	f.mu.RUnlock()
+
+	if ok && !forceRefresh && now.Before(entry.expiresAt) {
+		if k, found := entry.keys[kid]; found {
+			return k, nil
+		}
+		return nil, fmt.Errorf("kid %q not found in JWKS", kid)
+	}
+	if ok && forceRefresh && now.Sub(entry.fetchedAt) < f.minRefreshInterval {
+		if k, found := entry.keys[kid]; found {
+			return k, nil
+		}
+		return nil, fmt.Errorf("kid %q not found in JWKS (refresh throttled)", kid)
+	}
+
+	client := &http.Client{
+		Transport: f.transport,
+		Timeout:   f.timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("too many redirects fetching jwks_uri")
+			}
+			if !strings.EqualFold(req.URL.Scheme, "https") {
+				return errors.New("jwks_uri redirect must use https")
+			}
+			return nil
+		},
+	}
+	body, err := f.doGet(ctx, client, jwksURI)
+	if err != nil {
+		return nil, fmt.Errorf("fetch JWKS %q: %w", jwksURI, err)
+	}
+	var set JWKS
+	if err := json.Unmarshal(body, &set); err != nil {
+		return nil, fmt.Errorf("decode JWKS %q: %w", jwksURI, err)
+	}
+	keys := make(map[string]crypto.PublicKey, len(set.Keys))
+	for i := range set.Keys {
+		jwk := &set.Keys[i]
+		if jwk.Kid == "" {
+			continue
+		}
+		pub, err := jwk.PublicKey()
+		if err != nil {
+			// Skip unsupported or non-signing keys (e.g. encryption keys) safely.
+			continue
+		}
+		keys[jwk.Kid] = pub
+	}
+	if f.cacheTTL > 0 {
+		f.mu.Lock()
+		f.jwksCache[jwksURI] = cachedJWKS{
+			keys:      keys,
+			fetchedAt: now,
+			expiresAt: now.Add(f.cacheTTL),
+		}
+		f.mu.Unlock()
+	}
+	if k, found := keys[kid]; found {
+		return k, nil
+	}
+	return nil, fmt.Errorf("kid %q not found in JWKS", kid)
+}
+
+func (f *HTTPFetcher) doGet(ctx context.Context, client *http.Client, target string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if f.userAgent != "" {
+		req.Header.Set("User-Agent", f.userAgent)
+	}
+	resp, err := client.Do(req) //nolint:gosec // SSRF mitigated by NewSafeTransport public-IP dialer
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+	}
+	limited := io.LimitReader(resp.Body, f.maxBodyBytes+1)
+	body, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > f.maxBodyBytes {
+		return nil, fmt.Errorf("response exceeds %d bytes", f.maxBodyBytes)
+	}
+	return body, nil
+}
+
+// StaticFetcher is an in-memory Fetcher useful for unit tests or closed allowlists.
+type StaticFetcher struct {
+	mu      sync.RWMutex
+	clients map[string]*ClientMetadata
+	keys    map[string]map[string]crypto.PublicKey
+}
+
+// NewStaticFetcher returns an empty in-memory Fetcher.
+func NewStaticFetcher() *StaticFetcher {
+	return &StaticFetcher{
+		clients: make(map[string]*ClientMetadata),
+		keys:    make(map[string]map[string]crypto.PublicKey),
+	}
+}
+
+// Register registers a client metadata document and its public keys by kid.
+func (s *StaticFetcher) Register(meta *ClientMetadata, keys map[string]crypto.PublicKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.clients[meta.ClientID] = meta
+	copied := make(map[string]crypto.PublicKey, len(keys))
+	for k, v := range keys {
+		copied[k] = v
+	}
+	s.keys[meta.ClientID] = copied
+}
+
+// FetchMetadata returns the registered metadata for clientID.
+func (s *StaticFetcher) FetchMetadata(_ context.Context, clientID string) (*ClientMetadata, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	meta, ok := s.clients[clientID]
+	if !ok {
+		return nil, fmt.Errorf("unknown client_id %q", clientID)
+	}
+	return meta, nil
+}
+
+// FetchKey returns the registered public key for (clientID, kid).
+func (s *StaticFetcher) FetchKey(_ context.Context, clientID, kid string) (crypto.PublicKey, *ClientMetadata, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	meta, ok := s.clients[clientID]
+	if !ok {
+		return nil, nil, fmt.Errorf("unknown client_id %q", clientID)
+	}
+	pub, ok := s.keys[clientID][kid]
+	if !ok {
+		return nil, meta, fmt.Errorf("unknown kid %q for client_id %q", kid, clientID)
+	}
+	return pub, meta, nil
+}
+
+// ReplayStore records seen JWT IDs (jti) until expiration to prevent replay attacks.
+// Implement this interface with Redis/Valkey for multi-replica deployments.
+type ReplayStore interface {
+	// CheckAndRemember atomically checks whether (namespace, jti) was already seen.
+	// If unseen, it records the entry for ttl and returns (false, nil).
+	// If already seen, it returns (true, nil).
+	CheckAndRemember(ctx context.Context, namespace, jti string, ttl time.Duration) (replayed bool, err error)
+}
+
+// MemoryReplayStore is a concurrency-safe in-memory ReplayStore with lazy pruning.
+type MemoryReplayStore struct {
+	Now func() time.Time
+
+	mu      sync.Mutex
+	entries map[string]time.Time
+}
+
+// NewMemoryReplayStore creates an in-memory ReplayStore.
+func NewMemoryReplayStore() *MemoryReplayStore {
+	return &MemoryReplayStore{
+		Now:     time.Now,
+		entries: make(map[string]time.Time),
+	}
+}
+
+// CheckAndRemember implements ReplayStore in memory with lazy expiry pruning.
+func (m *MemoryReplayStore) CheckAndRemember(_ context.Context, namespace, jti string, ttl time.Duration) (bool, error) {
+	nowFn := m.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+	key := namespace + "\x00" + jti
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.entries) > 4096 {
+		for k, exp := range m.entries {
+			if !now.Before(exp) {
+				delete(m.entries, k)
+			}
+		}
+	}
+	if exp, exists := m.entries[key]; exists && now.Before(exp) {
+		return true, nil
+	}
+	if ttl <= 0 {
+		ttl = time.Minute
+	}
+	m.entries[key] = now.Add(ttl)
+	return false, nil
+}
+
+// VerifiedAssertion holds the verified claims of an RFC 7523 private_key_jwt client assertion.
+type VerifiedAssertion struct {
+	ClientID string
+	Subject  string
+	Audience string
+	JTI      string
+	IssuedAt time.Time
+	Expiry   time.Time
+	Alg      string
+	Kid      string
+	Metadata *ClientMetadata
+}
+
+// AssertionVerifier verifies Poppy 1.0 RFC 7523 private_key_jwt client assertions (§4.1, §10.4).
+type AssertionVerifier struct {
+	// Issuer is the Company's OAuth issuer identifier. Client assertion `aud` MUST equal this exactly.
+	Issuer string
+	// Fetcher resolves the Personal Agent's CIMD and jwks_uri. Defaults to NewHTTPFetcher().
+	Fetcher Fetcher
+	// Replay rejects reused jti per client_id until exp (recommended by RFC 7523 §3 & Poppy Guides).
+	Replay ReplayStore
+	// MaxLifetime caps exp - iat. Defaults to 5 minutes; MUST NOT be set below 5 minutes per §4.1.
+	MaxLifetime time.Duration
+	// ClockSkew is the clock skew tolerance for iat/exp. Defaults to 30 seconds.
+	ClockSkew time.Duration
+	// AllowClient optionally approves or rejects a Personal Agent client_id by policy (§4.1).
+	AllowClient func(ctx context.Context, clientID string) error
+	// Now overrides time.Now for deterministic testing.
+	Now func() time.Time
+}
+
+type assertionPayload struct {
+	Iss string          `json:"iss"`
+	Sub string          `json:"sub"`
+	Aud json.RawMessage `json:"aud"`
+	Iat *int64          `json:"iat"`
+	Exp *int64          `json:"exp"`
+	JTI string          `json:"jti"`
+}
+
+// Verify validates a Personal Agent's private_key_jwt client assertion.
+// On failure it returns an error wrapping *poppy.Error with code invalid_client.
+func (v *AssertionVerifier) Verify(ctx context.Context, rawAssertion string) (*VerifiedAssertion, *poppy.Error) {
+	if v == nil || strings.TrimSpace(v.Issuer) == "" {
+		return nil, invalidClient("assertion verifier missing issuer", nil)
+	}
+	tok, err := jws.ParseCompact(rawAssertion)
+	if err != nil {
+		return nil, invalidClient("malformed client assertion", err)
+	}
+	if len(tok.Header.JWK) > 0 {
+		return nil, invalidClient("client assertion must not embed jwk", nil)
+	}
+	switch strings.ToLower(tok.Header.Typ) {
+	case "", "jwt", "client-authentication+jwt":
+	default:
+		return nil, invalidClient(fmt.Sprintf("disallowed client assertion typ %q", tok.Header.Typ), nil)
+	}
+	if tok.Header.Alg != jws.AlgES256 && tok.Header.Alg != jws.AlgPS384 {
+		return nil, invalidClient(fmt.Sprintf("unsupported client assertion alg %q", tok.Header.Alg), nil)
+	}
+	if strings.TrimSpace(tok.Header.Kid) == "" {
+		return nil, invalidClient("client assertion missing kid", nil)
+	}
+
+	var claims assertionPayload
+	if err := json.Unmarshal(tok.RawPayload, &claims); err != nil {
+		return nil, invalidClient("invalid client assertion payload", err)
+	}
+	if claims.Iss == "" || claims.Sub == "" || claims.Iss != claims.Sub {
+		return nil, invalidClient("client assertion iss and sub must match and be non-empty", nil)
+	}
+	if _, err := parseStrictHTTPSURL(claims.Iss); err != nil {
+		return nil, invalidClient("client assertion iss must be an https URL", err)
+	}
+	aud, err := jws.ParseSingleAudience(claims.Aud)
+	if err != nil || aud != v.Issuer {
+		return nil, invalidClient("client assertion aud must equal issuer as a single string", err)
+	}
+	if claims.Iat == nil || claims.Exp == nil {
+		return nil, invalidClient("client assertion must include iat and exp", nil)
+	}
+	if strings.TrimSpace(claims.JTI) == "" {
+		return nil, invalidClient("client assertion missing jti", nil)
+	}
+
+	nowFn := v.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+	skew := v.ClockSkew
+	if skew <= 0 {
+		skew = DefaultClockSkew
+	}
+	maxLife := v.MaxLifetime
+	if maxLife < DefaultMaxAssertionLifetime {
+		maxLife = DefaultMaxAssertionLifetime
+	}
+
+	iat := time.Unix(*claims.Iat, 0)
+	exp := time.Unix(*claims.Exp, 0)
+	if !exp.After(iat) {
+		return nil, invalidClient("client assertion exp must be after iat", nil)
+	}
+	if exp.Sub(iat) > maxLife {
+		return nil, invalidClient("client assertion lifetime exceeds 5 minutes", nil)
+	}
+	if now.After(exp.Add(skew)) {
+		return nil, invalidClient("client assertion expired", nil)
+	}
+	if iat.After(now.Add(skew)) {
+		return nil, invalidClient("client assertion iat is in the future", nil)
+	}
+
+	if v.AllowClient != nil {
+		if err := v.AllowClient(ctx, claims.Iss); err != nil {
+			return nil, invalidClient("client refused by policy", err)
+		}
+	}
+
+	fetcher := v.Fetcher
+	if fetcher == nil {
+		fetcher = NewHTTPFetcher()
+	}
+	pub, meta, err := fetcher.FetchKey(ctx, claims.Iss, tok.Header.Kid)
+	if err != nil {
+		return nil, invalidClient("failed to resolve client public key", err)
+	}
+	if err := jws.VerifySignature(tok, pub, jws.AlgES256, jws.AlgPS384); err != nil {
+		return nil, invalidClient("client assertion signature invalid", err)
+	}
+
+	if v.Replay != nil {
+		ttl := exp.Add(skew).Sub(now)
+		if ttl < skew {
+			ttl = skew
+		}
+		replayed, err := v.Replay.CheckAndRemember(ctx, "assertion:"+claims.Iss, claims.JTI, ttl)
+		if err != nil {
+			return nil, invalidClient("replay check failed", err)
+		}
+		if replayed {
+			return nil, invalidClient("client assertion jti replayed", nil)
+		}
+	}
+
+	return &VerifiedAssertion{
+		ClientID: claims.Iss,
+		Subject:  claims.Sub,
+		Audience: aud,
+		JTI:      claims.JTI,
+		IssuedAt: iat,
+		Expiry:   exp,
+		Alg:      tok.Header.Alg,
+		Kid:      tok.Header.Kid,
+		Metadata: meta,
+	}, nil
+}
+
+// VerifyFormRequest validates RFC 7523 private_key_jwt parameters from an OAuth token/revocation form request.
+// Checks client_assertion_type, optional client_id match, and client_assertion signature/claims.
+func (v *AssertionVerifier) VerifyFormRequest(ctx context.Context, values url.Values) (*VerifiedAssertion, *poppy.Error) {
+	if values.Get("client_assertion_type") != poppy.ClientAssertionTypeJWTBearer {
+		return nil, invalidClient("client_assertion_type must be urn:ietf:params:oauth:client-assertion-type:jwt-bearer", nil)
+	}
+	rawAssertion := values.Get("client_assertion")
+	if rawAssertion == "" {
+		return nil, invalidClient("missing client_assertion", nil)
+	}
+	verified, perr := v.Verify(ctx, rawAssertion)
+	if perr != nil {
+		return nil, perr
+	}
+	if cid := values.Get("client_id"); cid != "" && cid != verified.ClientID {
+		return nil, invalidClient("client_id does not match client_assertion iss", nil)
+	}
+	return verified, nil
+}
+
+func invalidClient(desc string, cause error) *poppy.Error {
+	return &poppy.Error{
+		Code:        poppy.CodeInvalidClient,
+		Description: desc,
+		HTTPStatus:  http.StatusUnauthorized,
+		Cause:       cause,
+	}
+}
+
+func parseStrictHTTPSURL(raw string) (*url.URL, error) {
+	if strings.TrimSpace(raw) == "" || strings.ContainsAny(raw, " \t\r\n") {
+		return nil, errors.New("URL is empty or contains whitespace")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+		return nil, fmt.Errorf("URL %q must be an https URL with host", raw)
+	}
+	if u.Fragment != "" || u.User != nil {
+		return nil, fmt.Errorf("URL %q must not include userinfo or fragment", raw)
+	}
+	return u, nil
+}

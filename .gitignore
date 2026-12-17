@@ -1,0 +1,6 @@
+coverage.out
+*.test
+*.pem
+.poppy/
+.DS_Store
+.idea/

@@ -1,0 +1,178 @@
+package identity_test
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"testing"
+	"time"
+
+	"github.com/smallfish06/poppy-go"
+	"github.com/smallfish06/poppy-go/agent"
+	"github.com/smallfish06/poppy-go/identity"
+	"github.com/smallfish06/poppy-go/internal/jws"
+)
+
+func TestIsPublicIP(t *testing.T) {
+	blocked := []string{"127.0.0.1", "::1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "fe80::1"}
+	for _, s := range blocked {
+		if identity.IsPublicIP(netip.MustParseAddr(s)) {
+			t.Errorf("IsPublicIP(%s) = true, want false", s)
+		}
+	}
+	allowed := []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"}
+	for _, s := range allowed {
+		if !identity.IsPublicIP(netip.MustParseAddr(s)) {
+			t.Errorf("IsPublicIP(%s) = false, want true", s)
+		}
+	}
+}
+
+func TestAssertionVerifierES256AndPS384AndNegativeCases(t *testing.T) {
+	now := time.Unix(1790900000, 0)
+
+	// Start TLS server hosting Personal Agent CIMD and JWKS.
+	var ag *agent.Agent
+	mux := http.NewServeMux()
+	mux.HandleFunc("/agent.json", func(w http.ResponseWriter, r *http.Request) { ag.MetadataHandler().ServeHTTP(w, r) })
+	mux.HandleFunc("/jwks.json", func(w http.ResponseWriter, r *http.Request) { ag.JWKSHandler().ServeHTTP(w, r) })
+	mux.HandleFunc("/redirect-agent.json", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/agent.json", http.StatusFound)
+	})
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		key  any
+	}{
+		{"ES256", nil},
+		{"PS384", rsaKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := agent.Config{
+				ClientID:     srv.URL + "/agent.json",
+				ClientName:   "Test Personal Agent",
+				JWKSURI:      srv.URL + "/jwks.json",
+				RedirectURIs: []string{srv.URL + "/callback", "http://127.0.0.1:8080/cb"},
+				Now:          func() time.Time { return now },
+			}
+			if k, ok := tc.key.(*rsa.PrivateKey); ok {
+				cfg.RootKey = k
+			}
+			var err error
+			ag, err = agent.New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			fetcher := identity.NewHTTPFetcher(
+				identity.WithHTTPClient(srv.Client()),
+				identity.WithCacheTTL(0),
+			)
+			replay := identity.NewMemoryReplayStore()
+			replay.Now = func() time.Time { return now }
+			v := &identity.AssertionVerifier{
+				Issuer:  "https://auth.company.example",
+				Fetcher: fetcher,
+				Replay:  replay,
+				Now:     func() time.Time { return now },
+			}
+
+			assertion, err := ag.SignClientAssertion("https://auth.company.example", 3*time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Valid form request passes.
+			form := url.Values{
+				"client_id":             {cfg.ClientID},
+				"client_assertion_type": {poppy.ClientAssertionTypeJWTBearer},
+				"client_assertion":      {assertion},
+			}
+			verified, perr := v.VerifyFormRequest(context.Background(), form)
+			if perr != nil {
+				t.Fatalf("VerifyFormRequest failed: %v", perr)
+			}
+			if verified.ClientID != cfg.ClientID || verified.Audience != "https://auth.company.example" {
+				t.Fatalf("unexpected verified assertion: %+v", verified)
+			}
+
+			// Replay of identical jti must be rejected.
+			if _, perr := v.Verify(context.Background(), assertion); perr == nil || perr.Code != poppy.CodeInvalidClient {
+				t.Fatalf("expected invalid_client on replay, got %v", perr)
+			}
+
+			// Redirecting client_id must be rejected by fetcher (§4.1).
+			if _, err := fetcher.FetchMetadata(context.Background(), srv.URL+"/redirect-agent.json"); err == nil {
+				t.Fatal("expected redirecting client_id to be rejected")
+			}
+
+			// Wrong aud (token endpoint URL instead of issuer) must be rejected (§10.4).
+			badAud, err := ag.SignClientAssertion("https://auth.company.example/oauth/token", 2*time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, perr := v.Verify(context.Background(), badAud); perr == nil {
+				t.Fatal("expected token endpoint aud to be rejected")
+			}
+		})
+	}
+
+	// Adversarial raw assertions: array aud, >5m lifetime, wrong key, disallowed typ.
+	ecKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ag, _ = agent.New(agent.Config{
+		ClientID:     srv.URL + "/agent.json",
+		ClientName:   "Test Agent",
+		JWKSURI:      srv.URL + "/jwks.json",
+		RedirectURIs: []string{srv.URL + "/cb"},
+		RootKey:      ecKey,
+		Now:          func() time.Time { return now },
+	})
+	v := &identity.AssertionVerifier{
+		Issuer:  "https://auth.company.example",
+		Fetcher: identity.NewHTTPFetcher(identity.WithHTTPClient(srv.Client()), identity.WithCacheTTL(0)),
+		Now:     func() time.Time { return now },
+	}
+
+	// aud as array
+	arrTok, _ := jws.Sign(
+		map[string]any{"alg": "ES256", "typ": "JWT", "kid": ag.RootKid()},
+		map[string]any{"iss": ag.ClientMetadata().ClientID, "sub": ag.ClientMetadata().ClientID, "aud": []string{"https://auth.company.example"}, "iat": now.Unix(), "exp": now.Add(2 * time.Minute).Unix(), "jti": "jti-1234567890123456789012"},
+		ecKey,
+	)
+	if _, perr := v.Verify(context.Background(), arrTok); perr == nil {
+		t.Fatal("expected array aud to be rejected")
+	}
+
+	// lifetime > 5 minutes
+	longTok, _ := jws.Sign(
+		map[string]any{"alg": "ES256", "typ": "JWT", "kid": ag.RootKid()},
+		map[string]any{"iss": ag.ClientMetadata().ClientID, "sub": ag.ClientMetadata().ClientID, "aud": "https://auth.company.example", "iat": now.Unix(), "exp": now.Add(6 * time.Minute).Unix(), "jti": "jti-1234567890123456789013"},
+		ecKey,
+	)
+	if _, perr := v.Verify(context.Background(), longTok); perr == nil {
+		t.Fatal("expected >5m client assertion to be rejected")
+	}
+
+	// poppy-session+jwt cross-type confusion must be rejected
+	wrongTyp, _ := jws.Sign(
+		map[string]any{"alg": "ES256", "typ": poppy.TypSessionJWT, "kid": ag.RootKid()},
+		map[string]any{"iss": ag.ClientMetadata().ClientID, "sub": ag.ClientMetadata().ClientID, "aud": "https://auth.company.example", "iat": now.Unix(), "exp": now.Add(2 * time.Minute).Unix(), "jti": "jti-1234567890123456789014"},
+		ecKey,
+	)
+	if _, perr := v.Verify(context.Background(), wrongTyp); perr == nil {
+		t.Fatal("expected poppy-session+jwt typ to be rejected as client assertion")
+	}
+}
