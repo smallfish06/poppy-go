@@ -315,6 +315,11 @@ type MemoryStore struct {
 	requests  map[string]memRequest // key: clientID + \x00 + userID + \x00 + reqID
 	subs      map[string]map[chan struct{}]struct{}
 	lastPrune time.Time
+	// prunedConvs and prunedRequests are the map sizes after the latest prune. The
+	// next threshold-triggered prune waits until a map has doubled since, so that
+	// Starts do not each scan both maps while many entries are live.
+	prunedConvs    int
+	prunedRequests int
 }
 
 // memRequest is an accepted request ID: its stored response and the conversation
@@ -377,11 +382,14 @@ func (m *MemoryStore) pruneLocked(now time.Time) int {
 		}
 	}
 	m.lastPrune = now
+	m.prunedConvs = len(m.convs)
+	m.prunedRequests = len(m.requests)
 	return removed
 }
 
 func (m *MemoryStore) maybePruneLocked(now time.Time) {
-	if len(m.convs) > 4096 || len(m.requests) > 16384 || (!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
+	if len(m.convs) > max(4096, 2*m.prunedConvs) || len(m.requests) > max(16384, 2*m.prunedRequests) ||
+		(!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
 		m.pruneLocked(now)
 	} else if m.lastPrune.IsZero() {
 		m.lastPrune = now
