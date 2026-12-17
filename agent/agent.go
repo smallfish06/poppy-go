@@ -337,6 +337,12 @@ func (d *DiscoveryClient) doGet(ctx context.Context, client *http.Client, target
 		return nil, nil, 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		// Callers use only the status of other responses: a protected resource
+		// metadata 404 means "no issuer" (§3.2) whatever its body, so its size
+		// must not turn that into an error.
+		return nil, resp.Request.URL, resp.StatusCode, nil
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, d.maxBodyBytes+1))
 	if err != nil {
 		return nil, resp.Request.URL, resp.StatusCode, err

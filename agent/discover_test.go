@@ -244,6 +244,13 @@ func TestDiscover(t *testing.T) {
 			want:   &wantCompany{finalURL: origin + poppyPath, domain: "example.com", audience: origin, hasPRM: true},
 		},
 		{
+			// §3.2: a 404 means no issuer, whatever its body.
+			name: "issuerless when the 404 body is over the size limit",
+			routes: with(issuerlessSite(), "example.com"+prmPath,
+				rawBody(http.StatusNotFound, strings.Repeat("x", int(limit)+1))),
+			want: &issuerless,
+		},
+		{
 			name:    "issuerless refused when poppy.json sets auth.issuer",
 			routes:  issuerlessSite(withAuth(discovery.Auth{Issuer: origin})),
 			wantErr: "sets auth.issuer but domain has no OAuth issuer",
