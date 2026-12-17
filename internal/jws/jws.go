@@ -4,7 +4,6 @@ package jws
 
 import (
 	"crypto"
-	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -123,19 +122,15 @@ func (k *JWK) PublicKey() (crypto.PublicKey, error) {
 		if err != nil || len(yb) != 32 {
 			return nil, errors.New("invalid EC P-256 y coordinate")
 		}
-		// Validate point lies on P-256 curve via crypto/ecdh (constant-time, non-deprecated).
 		uncompressed := make([]byte, 65)
 		uncompressed[0] = 0x04
 		copy(uncompressed[1:33], xb)
 		copy(uncompressed[33:65], yb)
-		if _, err := ecdh.P256().NewPublicKey(uncompressed); err != nil {
-			return nil, fmt.Errorf("EC point not on P-256 curve: %w", err)
+		pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), uncompressed)
+		if err != nil {
+			return nil, fmt.Errorf("invalid EC P-256 public key: %w", err)
 		}
-		return &ecdsa.PublicKey{
-			Curve: elliptic.P256(),
-			X:     new(big.Int).SetBytes(xb),
-			Y:     new(big.Int).SetBytes(yb),
-		}, nil
+		return pub, nil
 
 	case "RSA":
 		nb, err := decodeB64URL(k.N)
@@ -173,15 +168,18 @@ func FromPublicKey(pub crypto.PublicKey, kid string) (JWK, error) {
 		if k == nil || k.Curve != elliptic.P256() {
 			return JWK{}, errors.New("only ECDSA P-256 keys are supported")
 		}
-		xb := make([]byte, 32)
-		yb := make([]byte, 32)
-		k.X.FillBytes(xb)
-		k.Y.FillBytes(yb)
+		raw, err := k.Bytes()
+		if err != nil {
+			return JWK{}, fmt.Errorf("encode ECDSA P-256 public key: %w", err)
+		}
+		if len(raw) != 65 || raw[0] != 0x04 {
+			return JWK{}, errors.New("unexpected ECDSA P-256 public key encoding")
+		}
 		jwk := JWK{
 			Kty: "EC",
 			Crv: "P-256",
-			X:   base64.RawURLEncoding.EncodeToString(xb),
-			Y:   base64.RawURLEncoding.EncodeToString(yb),
+			X:   base64.RawURLEncoding.EncodeToString(raw[1:33]),
+			Y:   base64.RawURLEncoding.EncodeToString(raw[33:65]),
 			Use: "sig",
 			Alg: AlgES256,
 			Kid: kid,
