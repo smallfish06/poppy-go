@@ -847,7 +847,8 @@ type Handler struct {
 
 	// OnResponderPanic is optionally called when OnMessage panics inside its background
 	// goroutine. Panics are always recovered so the server does not crash and the
-	// conversation's working state is still decremented cleanly.
+	// conversation's working state is still decremented cleanly. A panic in
+	// OnResponderPanic itself is recovered and dropped.
 	OnResponderPanic func(convID string, recovered any)
 
 	// ResolveAccount optionally validates signed-in access tokens.
@@ -1216,8 +1217,8 @@ func (h *Handler) dispatchResponder(sess *session.Result, convID string, userMsg
 			}
 			h.workingMu.Unlock()
 
-			if r != nil && h.OnResponderPanic != nil {
-				h.OnResponderPanic(convID, r)
+			if r != nil {
+				h.reportResponderPanic(convID, r)
 			}
 		}()
 		reply := func(rctx context.Context, msg Message) error {
@@ -1226,6 +1227,17 @@ func (h *Handler) dispatchResponder(sess *session.Result, convID string, userMsg
 		}
 		h.OnMessage(ctx, &sessCopy, convID, userMsg, reply)
 	}()
+}
+
+// reportResponderPanic passes a panic recovered from OnMessage to OnResponderPanic. It
+// runs in the Responder's goroutine, where an unrecovered panic ends the process, so a
+// panic in OnResponderPanic itself is recovered and dropped.
+func (h *Handler) reportResponderPanic(convID string, recovered any) {
+	if h.OnResponderPanic == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	h.OnResponderPanic(convID, recovered)
 }
 
 func (h *Handler) handleReadEvents(w http.ResponseWriter, r *http.Request, sess *session.Result, owner Owner, convID string) {
