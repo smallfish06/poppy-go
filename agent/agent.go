@@ -738,7 +738,15 @@ func (s *Session) RotateDelegatedKey() error {
 }
 
 // SignSessionJWT signs a single-request Poppy-Session JWT for (method, targetURL, optional accessToken).
+//
+// The JWT's htm is method upper-cased. session-jwt.schema.json allows only
+// upper-case ASCII letters in htm, so an empty method, or one with any other
+// character such as "M-SEARCH" or "GE T", returns an error instead of a JWT that
+// Companies refuse.
 func (s *Session) SignSessionJWT(method, targetURL, accessToken string) (string, error) {
+	if !isASCIILetters(method) {
+		return "", fmt.Errorf("invalid Session JWT method %q: htm must be ASCII letters (session-jwt.schema.json)", method)
+	}
 	htu, err := poppy.NormalizeHTU(targetURL)
 	if err != nil {
 		return "", err
@@ -826,6 +834,20 @@ func (s *Session) SignRequest(req *http.Request) error {
 		req.Header.Set(poppy.HeaderExtensions, ext)
 	}
 	return nil
+}
+
+// isASCIILetters reports whether s is one or more ASCII letters, so that
+// strings.ToUpper(s) matches session-jwt.schema.json's htm pattern ^[A-Z]+$.
+func isASCIILetters(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if c := s[i]; (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+			return false
+		}
+	}
+	return true
 }
 
 func randomID(nBytes int) (string, error) {

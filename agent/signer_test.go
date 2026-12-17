@@ -502,6 +502,55 @@ func TestSessionSignRequestVerifies(t *testing.T) {
 	}
 }
 
+// A Session JWT's htm is the request method upper-cased, and session-jwt.schema.json
+// allows only upper-case ASCII letters (^[A-Z]+$), as session.Verifier does. A method
+// of ASCII letters in any case is signed and verifies; any other method is refused
+// when signing instead of producing a JWT that every Company rejects.
+func TestSessionSignMethod(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	ag := newTestAgent(t, testConfig(nil, func() time.Time { return now }))
+	v := newSessionVerifier(t, ag, now)
+	sess, err := ag.NewSession("https://company.example", "usr_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const target = "https://api.company.example/v1/items/1"
+
+	for _, m := range []string{"patch", "Get", "PROPFIND"} {
+		req := httptest.NewRequest(m, target, nil)
+		if err := sess.SignRequest(req); err != nil {
+			t.Fatalf("SignRequest(%q): %v", m, err)
+		}
+		claims, _ := verifySessionJWT(t, req.Header.Get(poppy.HeaderSession))
+		if want := strings.ToUpper(m); claims.HTM != want {
+			t.Fatalf("SignRequest(%q): htm = %q, want %q", m, claims.HTM, want)
+		}
+		if _, err := v.VerifyRequest(req); err != nil {
+			t.Fatalf("session.Verifier rejected a %q request signed for it: %v", m, err)
+		}
+	}
+
+	for _, m := range []string{
+		"", " ", "GE T", "GET ", "GET\r\n", "GET\x00", "(GET)", "GET1",
+		"M-SEARCH", "VERSION-CONTROL", // RFC 9110 tokens, but not htm
+		"G\u00c9T",  // a non-ASCII letter
+		"po\u017ft", // upper-cases to "POST" (U+017F LATIN SMALL LETTER LONG S)
+	} {
+		if _, err := sess.SignSessionJWT(m, target, ""); err == nil {
+			t.Errorf("SignSessionJWT(%q) signed a JWT, want an error", m)
+		}
+	}
+
+	// SignRequest returns that error and sets no header.
+	req := httptest.NewRequest("M-SEARCH", target, nil)
+	if err := sess.SignRequest(req); err == nil {
+		t.Error(`SignRequest("M-SEARCH") succeeded, want an error`)
+	}
+	if len(req.Header) != 0 {
+		t.Errorf(`SignRequest("M-SEARCH") set headers %v`, req.Header)
+	}
+}
+
 // SignRequest takes a hand-built *http.Request as net/http does: an empty Method
 // means GET (a Session JWT with an empty htm is refused by every Company), and a
 // nil Header is allowed.
