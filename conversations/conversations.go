@@ -976,10 +976,11 @@ func (h *Handler) stopping() <-chan struct{} {
 // message gets HTTP 503 with Retry-After and is not accepted, so the Personal Agent can
 // send it again later, to this or another server, with the same request ID (§8.3). This
 // includes a retry of a message accepted before Shutdown: the 503 comes before the
-// Store looks up the request ID. An event stream ends once it has sent the events
-// already recorded (§8.6 lets the Company close a stream at any time; the Personal
-// Agent reconnects with Last-Event-ID), and a long poll (?wait) returns without waiting
-// (§8.5). The other requests are served as before.
+// Store looks up the request ID. An open event stream ends without waiting for more
+// events, possibly before it sent the latest ones (§8.6 lets the Company close a stream
+// at any time): the Personal Agent gets every event it has not received when it
+// reconnects with Last-Event-ID. A long poll (?wait) returns without waiting (§8.5).
+// The other requests are served as before.
 //
 // http.Server.Shutdown waits for open requests, event streams and long polls included,
 // until its context is done. So start Shutdown no later than http.Server.Shutdown, and
