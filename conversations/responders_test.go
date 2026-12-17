@@ -75,27 +75,36 @@ func TestPanicInOnResponderPanicIsRecovered(t *testing.T) {
 	waitWorking(t, mux, sess, convID, false, "after the second Responder panicked")
 }
 
-// heldCall holds one SetWorking call of a holdingStore until it is opened. With
-// applyFirst, the update is applied before the call waits (a Store slow to return);
-// otherwise the call waits before it is applied (a slow write).
+// heldCall holds one SetWorking call of a holdingStore: before the update is applied
+// until apply is opened, then before the call returns until release is opened.
 type heldCall struct {
-	applyFirst bool
-	held       chan struct{} // closed when the call starts to wait
-	release    chan struct{}
-	returned   chan struct{} // closed when the call returns
-	once       sync.Once
+	held     chan struct{} // closed when the call starts to wait, before the update is applied
+	apply    chan struct{}
+	applied  chan struct{} // closed once the update is applied
+	release  chan struct{}
+	returned chan struct{} // closed when the call returns
+
+	applyOnce, releaseOnce sync.Once
 }
 
-func hold(applyFirst bool) *heldCall {
+func hold() *heldCall {
 	return &heldCall{
-		applyFirst: applyFirst,
-		held:       make(chan struct{}),
-		release:    make(chan struct{}),
-		returned:   make(chan struct{}),
+		held:     make(chan struct{}),
+		apply:    make(chan struct{}),
+		applied:  make(chan struct{}),
+		release:  make(chan struct{}),
+		returned: make(chan struct{}),
 	}
 }
 
-func (c *heldCall) open() { c.once.Do(func() { close(c.release) }) }
+// openApply lets the call apply the update; it still waits before it returns.
+func (c *heldCall) openApply() { c.applyOnce.Do(func() { close(c.apply) }) }
+
+// open lets the call apply the update and return.
+func (c *heldCall) open() {
+	c.openApply()
+	c.releaseOnce.Do(func() { close(c.release) })
+}
 
 // holdingStore holds the SetWorking calls listed in holds, by call number from 1.
 type holdingStore struct {
@@ -124,15 +133,11 @@ func (s *holdingStore) SetWorking(ctx context.Context, convID string, working bo
 		return s.MemoryStore.SetWorking(ctx, convID, working)
 	}
 	defer close(c.returned)
-	var err error
-	if c.applyFirst {
-		err = s.MemoryStore.SetWorking(ctx, convID, working)
-	}
 	close(c.held)
+	<-c.apply
+	err := s.MemoryStore.SetWorking(ctx, convID, working)
+	close(c.applied)
 	<-c.release
-	if !c.applyFirst {
-		err = s.MemoryStore.SetWorking(ctx, convID, working)
-	}
 	return err
 }
 
@@ -161,90 +166,61 @@ func gatedResponder(gates map[string]*gate, started chan<- string) conversations
 	}
 }
 
-// §8.7: a follow-up message is answered while another Responder's working=false update
-// on the same conversation is still in progress, and the conversation is working when
-// it is answered. Once the held update returns, working settles to true while the new
-// Responder runs, whichever update reached the Store last.
-func TestWorkingClearDoesNotHoldUpFollowUp(t *testing.T) {
-	for _, applyFirst := range []bool{false, true} {
-		t.Run("applyFirst="+strconv.FormatBool(applyFirst), func(t *testing.T) {
-			ag, v := newRegressionAgent(t)
-			// Call 1 sets working for f1, call 2 clears it when f1 returns.
-			unset := hold(applyFirst)
-			st := newHoldingStore(t, map[int]*heldCall{2: unset})
-			started := make(chan string, 2)
-			second := newGate(t)
-			h := &conversations.Handler{
-				Verifier:  v,
-				Store:     st,
-				OnMessage: gatedResponder(map[string]*gate{"f2": second}, started),
-			}
-			mux := http.NewServeMux()
-			h.Register(mux, "/poppy/conversations")
-			sess, _ := ag.NewSession(regressionAudience, "usr_held_clear")
-
-			convID := conversationID(t, requireStatus(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations", startBody("f1"), "")), http.StatusCreated))
-			base := "/poppy/conversations/" + convID
-			waitFor(t, started, "the first Responder")
-			waitFor(t, unset.held, "the first Responder's working=false update")
-
-			followUp := make(chan *httptest.ResponseRecorder, 1)
-			req := signed(t, sess, http.MethodPost, base+"/messages", messageBody("f2", "more"), "")
-			go func() { followUp <- serve(mux, req) }()
-			requireStatus(t, waitFor(t, followUp, "the follow-up while working=false is held"), http.StatusAccepted)
-			if !readEvents(t, serve(mux, signed(t, sess, http.MethodGet, base+"/events", "", ""))).Working {
-				t.Fatal("working = false when the follow-up was answered")
-			}
-			waitFor(t, started, "the second Responder")
-
-			unset.open()
-			waitFor(t, unset.returned, "the first Responder's update to return")
-			waitWorking(t, mux, sess, convID, true, "while the second Responder runs, after the first one's update returned")
-			second.open()
-			waitWorking(t, mux, sess, convID, false, "after both Responders returned")
-		})
-	}
-}
-
-// A message accepted while another Responder runs on the conversation and a working
-// update is still in progress writes working=true itself: the update in progress may
-// be a working=false that reached the Store last.
-func TestWorkingSetWhileAnotherUpdateIsInProgress(t *testing.T) {
+// §8.7: working is true from the moment the Company accepts a message until its
+// Responder returns. A follow-up accepted while the previous Responder's working=false
+// update is in progress must not be answered before that update reached the Store and
+// returned, or the update may land after the follow-up's working=true: the conversation
+// would then read not working while the new Responder runs, and a Personal Agent that
+// reads until working is false would stop before the reply.
+func TestFollowUpIsWorkingAfterPreviousResponderClears(t *testing.T) {
 	ag, v := newRegressionAgent(t)
-	// Call 1 sets working for g1, call 2 clears it when g1 returns (applied, then held),
-	// call 3 sets it for g2 (held before it is applied), call 4 is g3's.
-	unset, set := hold(true), hold(false)
-	st := newHoldingStore(t, map[int]*heldCall{2: unset, 3: set})
-	started := make(chan string, 3)
-	gates := map[string]*gate{"g2": newGate(t), "g3": newGate(t)}
-	h := &conversations.Handler{Verifier: v, Store: st, OnMessage: gatedResponder(gates, started)}
+	// Call 1 sets working for f1, call 2 clears it when f1 returns.
+	unset := hold()
+	st := newHoldingStore(t, map[int]*heldCall{2: unset})
+	started := make(chan string, 2)
+	second := newGate(t)
+	h := &conversations.Handler{
+		Verifier:  v,
+		Store:     st,
+		OnMessage: gatedResponder(map[string]*gate{"f2": second}, started),
+	}
 	mux := http.NewServeMux()
 	h.Register(mux, "/poppy/conversations")
-	sess, _ := ag.NewSession(regressionAudience, "usr_held_set")
-
-	convID := conversationID(t, requireStatus(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations", startBody("g1"), "")), http.StatusCreated))
+	sess, _ := ag.NewSession(regressionAudience, "usr_held_clear")
+	convID := conversationID(t, requireStatus(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations", startBody("f1"), "")), http.StatusCreated))
 	base := "/poppy/conversations/" + convID
 	waitFor(t, started, "the first Responder")
 	waitFor(t, unset.held, "the first Responder's working=false update")
 
-	second := make(chan *httptest.ResponseRecorder, 1)
-	req := signed(t, sess, http.MethodPost, base+"/messages", messageBody("g2", "more"), "")
-	go func() { second <- serve(mux, req) }()
-	waitFor(t, set.held, "the second message's working=true update")
-
-	requireStatus(t, serve(mux, signed(t, sess, http.MethodPost, base+"/messages", messageBody("g3", "more"), "")), http.StatusAccepted)
-	if !readEvents(t, serve(mux, signed(t, sess, http.MethodGet, base+"/events", "", ""))).Working {
-		t.Fatal("working = false when the third message was answered")
+	followUp := make(chan *httptest.ResponseRecorder, 1)
+	req := signed(t, sess, http.MethodPost, base+"/messages", messageBody("f2", "more"), "")
+	go func() { followUp <- serve(mux, req) }()
+	// Give the Handler time to answer the follow-up while the update is in progress.
+	var rec *httptest.ResponseRecorder
+	select {
+	case rec = <-followUp:
+	case <-time.After(100 * time.Millisecond):
 	}
-
+	// The first Responder's working=false reaches the Store now; its call has not returned.
+	unset.openApply()
+	waitFor(t, unset.applied, "the first Responder's working=false to be applied")
+	if rec != nil {
+		requireStatus(t, rec, http.StatusAccepted)
+		waitFor(t, started, "the second Responder")
+		if !readEvents(t, serve(mux, signed(t, sess, http.MethodGet, base+"/events", "", ""))).Working {
+			t.Fatal("working = false after the follow-up was answered, while its Responder runs")
+		}
+	}
 	unset.open()
-	set.open()
-	requireStatus(t, waitFor(t, second, "the second message's response"), http.StatusAccepted)
-	waitFor(t, unset.returned, "the first Responder's update to return")
-	waitWorking(t, mux, sess, convID, true, "while two Responders run")
-	gates["g2"].open()
-	gates["g3"].open()
-	waitWorking(t, mux, sess, convID, false, "after every Responder returned")
+	if rec == nil {
+		requireStatus(t, waitFor(t, followUp, "the follow-up once the update returned"), http.StatusAccepted)
+		waitFor(t, started, "the second Responder")
+	}
+	if !readEvents(t, serve(mux, signed(t, sess, http.MethodGet, base+"/events", "", ""))).Working {
+		t.Fatal("working = false while the second Responder runs")
+	}
+	second.open()
+	waitWorking(t, mux, sess, convID, false, "after both Responders returned")
 }
 
 // jitterStore delays each working update by a random time before applying it, so that

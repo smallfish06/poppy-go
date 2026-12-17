@@ -921,43 +921,10 @@ type Handler struct {
 	onResponderQueued func(convID string)
 }
 
-// workingEntry counts the Responders running on one conversation, so that working is
-// cleared only when the last of them returns.
 type workingEntry struct {
-	refs int // guarded by Handler.workingMu; the entry stays in Handler.working while refs > 0
-
-	// mu guards the fields below. It is not held during a Store call, so that a slow
-	// working update holds up neither another update nor the request that makes it.
-	mu      sync.Mutex
-	count   int  // Responders started and not yet returned
-	writes  int  // SetWorking calls in progress
-	overlap bool // SetWorking calls overlapped, so they may have reached the Store in any order
-}
-
-// setWorking writes working to the Store. It is called with e.mu held and returns with
-// it released; e.mu is not held during the Store call. Updates on one conversation may
-// therefore overlap and reach the Store in any order, so the last of several
-// overlapping updates to return writes the current value (count > 0) again, alone,
-// until no other update overlapped it: once no update is in progress, the Store holds
-// the current value, unless an update failed.
-func (e *workingEntry) setWorking(ctx context.Context, st Store, convID string, working bool) {
-	for {
-		if e.writes > 0 {
-			e.overlap = true
-		}
-		e.writes++
-		e.mu.Unlock()
-		err := st.SetWorking(ctx, convID, working)
-		e.mu.Lock()
-		e.writes--
-		if err != nil || e.writes > 0 || !e.overlap {
-			// An update still in progress writes the current value when it returns.
-			e.mu.Unlock()
-			return
-		}
-		e.overlap = false
-		working = e.count > 0
-	}
+	mu    sync.Mutex
+	count int
+	refs  int
 }
 
 // Register mounts the conversation routes on mux at basePath (e.g. "/poppy/conversations").
@@ -1522,18 +1489,17 @@ func (h *Handler) dispatchResponder(sess *session.Result, convID string, userMsg
 	entry.refs++
 	h.workingMu.Unlock()
 
-	// The conversation must be working when the request that accepted the message is
-	// answered (§8.7), so wait for working=true to reach the Store, but only for this
-	// update, not for one another Responder has in progress. With another Responder
-	// running and no update in progress, the Store holds true already. This Responder
-	// stays counted until after the update, so the update writes only true.
+	// entry.mu is held across SetWorking so that the updates of one conversation reach
+	// the Store in the order they are made: a message accepted while the previous
+	// Responder's working=false is in progress waits for it, and its working=true is
+	// written after it, so the conversation is working from the moment the request is
+	// answered until this Responder returns (§8.7).
 	entry.mu.Lock()
 	entry.count++
-	if entry.count == 1 || entry.writes > 0 {
-		entry.setWorking(context.Background(), st, convID, true)
-	} else {
-		entry.mu.Unlock()
+	if entry.count == 1 {
+		_ = st.SetWorking(context.Background(), convID, true)
 	}
+	entry.mu.Unlock()
 
 	sessCopy := *sess
 	sessCopy.Extensions = slices.Clone(sess.Extensions)
@@ -1545,10 +1511,9 @@ func (h *Handler) dispatchResponder(sess *session.Result, convID string, userMsg
 			entry.mu.Lock()
 			entry.count--
 			if entry.count == 0 {
-				entry.setWorking(context.Background(), st, convID, false)
-			} else {
-				entry.mu.Unlock()
+				_ = st.SetWorking(context.Background(), convID, false)
 			}
+			entry.mu.Unlock()
 
 			h.workingMu.Lock()
 			entry.refs--

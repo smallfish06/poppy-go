@@ -111,7 +111,7 @@ func TestShutdownWaitsForWorkingClearAndPanicReport(t *testing.T) {
 	t.Run("working update", func(t *testing.T) {
 		ag, v := newRegressionAgent(t)
 		// Call 1 sets working, call 2 clears it when the Responder returns.
-		unset := hold(false)
+		unset := hold()
 		st := newHoldingStore(t, map[int]*heldCall{2: unset})
 		h := &conversations.Handler{
 			Verifier:  v,
