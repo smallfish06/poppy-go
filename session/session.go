@@ -94,6 +94,11 @@ type MemoryStore struct {
 	sessions     map[string]Record
 	delegatedKey map[string]delegatedBinding
 	lastPrune    time.Time
+	// prunedSessions and prunedBindings are the map sizes after the latest prune.
+	// The next threshold-triggered prune waits until a map has doubled since, so
+	// pruning costs O(1) per call rather than a scan of both maps on every request.
+	prunedSessions int
+	prunedBindings int
 }
 
 // NewMemoryStore creates an in-memory Session Store.
@@ -137,11 +142,14 @@ func (m *MemoryStore) pruneLocked(now time.Time) int {
 		}
 	}
 	m.lastPrune = now
+	m.prunedSessions = len(m.sessions)
+	m.prunedBindings = len(m.delegatedKey)
 	return removed
 }
 
 func (m *MemoryStore) maybePruneLocked(now time.Time) {
-	if len(m.sessions) > 4096 || len(m.delegatedKey) > 4096 || (!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
+	if len(m.sessions) > max(4096, 2*m.prunedSessions) || len(m.delegatedKey) > max(4096, 2*m.prunedBindings) ||
+		(!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
 		m.pruneLocked(now)
 	} else if m.lastPrune.IsZero() {
 		m.lastPrune = now

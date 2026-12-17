@@ -81,6 +81,9 @@ type MemoryStore struct {
 	mu        sync.Mutex
 	entries   map[string]*memoryEntry
 	lastPrune time.Time
+	// prunedLen is len(entries) after the latest prune. The next threshold-triggered
+	// prune waits until entries has doubled since, so pruning costs O(1) per Issue.
+	prunedLen int
 }
 
 // NewMemoryStore creates an in-memory browser-session Store.
@@ -107,6 +110,7 @@ func (m *MemoryStore) pruneLocked(now time.Time) int {
 		}
 	}
 	m.lastPrune = now
+	m.prunedLen = len(m.entries)
 	return removed
 }
 
@@ -123,7 +127,7 @@ func (m *MemoryStore) Issue(_ context.Context, code string, cookieTokenHash [32]
 	now := m.nowTime()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.entries) > 4096 || (!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
+	if len(m.entries) > max(4096, 2*m.prunedLen) || (!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
 		m.pruneLocked(now)
 	} else if m.lastPrune.IsZero() {
 		m.lastPrune = now

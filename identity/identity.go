@@ -627,6 +627,9 @@ type MemoryReplayStore struct {
 	mu        sync.Mutex
 	entries   map[[sha256.Size]byte]time.Time
 	lastPrune time.Time
+	// prunedLen is len(entries) after the latest prune. The next threshold-triggered
+	// prune waits until entries has doubled since, so pruning costs O(1) per insert.
+	prunedLen int
 }
 
 // NewMemoryReplayStore creates an in-memory ReplayStore.
@@ -665,6 +668,7 @@ func (m *MemoryReplayStore) pruneLocked(now time.Time) int {
 		}
 	}
 	m.lastPrune = now
+	m.prunedLen = len(m.entries)
 	return removed
 }
 
@@ -682,7 +686,7 @@ func (m *MemoryReplayStore) CheckAndRemember(_ context.Context, namespace, jti s
 	key := replayKey(namespace, jti)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.entries) > 4096 || (!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
+	if len(m.entries) > max(4096, 2*m.prunedLen) || (!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
 		m.pruneLocked(now)
 	} else if m.lastPrune.IsZero() {
 		m.lastPrune = now
