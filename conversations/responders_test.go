@@ -224,7 +224,7 @@ func TestFollowUpIsWorkingAfterPreviousResponderClears(t *testing.T) {
 }
 
 // jitterStore delays each working update by a random time before applying it, so that
-// concurrent updates overlap and reach the Store in varying order.
+// messages are accepted and Responders return while an update is in progress.
 type jitterStore struct{ *conversations.MemoryStore }
 
 func (s jitterStore) SetWorking(ctx context.Context, convID string, working bool) error {
