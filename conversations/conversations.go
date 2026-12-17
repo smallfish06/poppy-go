@@ -233,13 +233,20 @@ var ErrAccountRequired = errors.New("conversation uses the User's account; reque
 // *poppy.Error request_id_conflict. A stored response is returned even if the
 // conversation has closed since.
 //
-// canonicalBody is the request body with members sorted by name, no insignificant
-// whitespace and numbers exactly as written; compare it byte for byte. Its format may
-// change between versions of this package: before v0.3.0, numbers were decoded as
-// float64, so 1.0 was stored as 1, 1e2 as 100, and integers above 2^53 were rounded.
-// So, in a Store shared by servers running different versions (e.g. during a rolling
-// upgrade), a retry handled by another version than the original request can get
-// request_id_conflict.
+// canonicalBody is the request body with no insignificant whitespace, members
+// sorted by name (the decoded names, byte by byte) and numbers exactly as written;
+// compare it byte for byte. Strings, member names included, are not kept as sent:
+// they are re-encoded as encoding/json's Marshal writes them. Escapes are decoded;
+// then ", \, \b, \f, \n, \r and \t are written as two-character escapes, other
+// control characters, <, >, &, U+2028 and U+2029 as \u escapes, and everything
+// else as UTF-8. For example, "\u0041\/" becomes "A/" and "x<y" becomes
+// "x\u003cy".
+//
+// The format of canonicalBody may change between versions of this package: before
+// v0.3.0, numbers were decoded as float64, so 1.0 was stored as 1, 1e2 as 100, and
+// integers above 2^53 were rounded. So, in a Store shared by servers running
+// different versions (e.g. during a rolling upgrade), a retry handled by another
+// version than the original request can get request_id_conflict.
 type Store interface {
 	// LookupRequestID checks whether (clientID, userID, reqID) was already accepted.
 	// Handler does not use it to decide whether to run OnMessage (see the created

@@ -134,6 +134,10 @@ func TestCanonicalJSONObject(t *testing.T) {
 		{" {\"a\" : \"x\"} \n\t", `{"a":"x"}`},
 		{`{"a":{"z":null,"y":true}}`, `{"a":{"y":true,"z":null}}`},
 		{`{"a":{},"b":[],"c":[{}]}`, `{"a":{},"b":[],"c":[{}]}`},
+		// Strings and names are re-encoded as encoding/json writes them (see Store).
+		{`{"b":"x<y&z>","a":"\u0041\/"}`, `{"a":"A/","b":"x\u003cy\u0026z\u003e"}`},
+		{`{"c":"\b\f\u0001\u007f\u2028\u2029\n\r\t\"\\"}`, `{"c":"\b\f\u0001` + "\x7f" + `\u2028\u2029\n\r\t\"\\"}`},
+		{`{"\u00e9":"\u00e9","\u0062":"\ud83d\ude00","a":1}`, `{"a":1,"b":"😀","é":"é"}`},
 		// Not a single JSON object.
 		{`{"a":1} {}`, ""},
 		{`{"a":1}{}`, ""},
