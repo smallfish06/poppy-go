@@ -191,7 +191,7 @@ go test -race -cover ./...
 
 - **Zero third-party dependencies**: pure Go `crypto/ecdsa`, `crypto/rsa`, `crypto/sha256`, `crypto/sha512`, and `net/http`.
 - **Strict JWS enforcement**: accepts only `ES256` (P-256) for `poppy-session+jwt`, and `ES256` / `PS384` (RSA 2048–4096 bits, PSS salt length 48) for delegations, client assertions, and DPoP proofs. Rejects `alg: none`, symmetric `HS*`, `RS256`, `jku`/`x5u`/`x5c`, private JWK fields, and array `aud`.
-- **SSRF protection by default**: `identity.NewSafeTransport(false)` validates resolved IPs at dial time and refuses loopback, RFC 1918 private, CGNAT, link-local, multicast, unspecified, documentation, benchmarking, and reserved destinations, plus IPv6 ranges that embed an IPv4 target (NAT64, 6to4, Teredo). It ignores `HTTP_PROXY`/`HTTPS_PROXY`, so the check always applies to the real destination. `client_id` metadata fetches never follow redirects (§4.1).
+- **SSRF protection by default**: `identity.NewSafeTransport(false)` validates resolved IPs at dial time and refuses loopback, RFC 1918 private, CGNAT, link-local, multicast, unspecified, documentation, benchmarking, and reserved destinations, plus IPv6 transition ranges (6to4, Teredo, local-use NAT64, and NAT64/IPv4-mapped non-public targets). It ignores `HTTP_PROXY`/`HTTPS_PROXY`, so the check always applies to the real destination. `client_id` metadata fetches never follow redirects (§4.1).
 - **Distributed-ready interfaces**: swap `identity.ReplayStore`, `session.Store`, `webjoin.Store`, and `conversations.Store` with Redis/Postgres implementations for multi-replica production deployments.
 
 ## Note for AI Agents

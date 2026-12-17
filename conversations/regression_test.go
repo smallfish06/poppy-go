@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -606,5 +607,130 @@ func TestDefaultStoreSharedUnderConcurrency(t *testing.T) {
 		if got := serve(mux, signed(t, sess, http.MethodGet, "/poppy/conversations/"+convID+"/events", "", "")); got.Code != http.StatusOK {
 			t.Errorf("conversation %d not found afterwards (%d): started in a different store?", i, got.Code)
 		}
+	}
+}
+
+// unwrapWriter mimics standard Go HTTP middleware that wraps http.ResponseWriter
+// without directly implementing http.Flusher, exposing the inner writer via Unwrap.
+type unwrapWriter struct {
+	w http.ResponseWriter
+}
+
+func (u *unwrapWriter) Header() http.Header         { return u.w.Header() }
+func (u *unwrapWriter) Write(p []byte) (int, error) { return u.w.Write(p) }
+func (u *unwrapWriter) WriteHeader(statusCode int)  { u.w.WriteHeader(statusCode) }
+func (u *unwrapWriter) Unwrap() http.ResponseWriter { return u.w }
+
+// nonFlushingWriter implements only http.ResponseWriter (no http.Flusher, no Unwrap).
+type nonFlushingWriter struct {
+	header http.Header
+	code   int
+	body   bytes.Buffer
+}
+
+func (n *nonFlushingWriter) Header() http.Header {
+	if n.header == nil {
+		n.header = make(http.Header)
+	}
+	return n.header
+}
+func (n *nonFlushingWriter) Write(p []byte) (int, error) { return n.body.Write(p) }
+func (n *nonFlushingWriter) WriteHeader(code int)        { n.code = code }
+
+// SSE must work through standard Unwrap() middleware wrappers and still fall back
+// to JSON when no underlying writer implements http.Flusher.
+func TestSSEUnwrapsResponseWriterMiddleware(t *testing.T) {
+	ag, v := newRegressionAgent(t)
+	st := conversations.NewMemoryStore()
+	h := &conversations.Handler{Verifier: v, Store: st}
+	mux := http.NewServeMux()
+	h.Register(mux, "/poppy/conversations")
+	sess, _ := ag.NewSession(regressionAudience, "usr_sse_unwrap")
+
+	convID := conversationID(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations",
+		`{"id":"u1","message":{"author":{"type":"agent"},"text":"hi"}}`, "")))
+	if rec := serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations/"+convID+"/close", `{"id":"u2"}`, "")); rec.Code != http.StatusAccepted {
+		t.Fatalf("close = %d", rec.Code)
+	}
+
+	req := signed(t, sess, http.MethodGet, "/poppy/conversations/"+convID+"/events", "", "")
+	req.Header.Set("Accept", "text/event-stream")
+	inner := httptest.NewRecorder()
+	mux.ServeHTTP(&unwrapWriter{w: inner}, req)
+	if inner.Code != http.StatusOK || inner.Header().Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("wrapped flusher got %d %q, want 200 text/event-stream", inner.Code, inner.Header().Get("Content-Type"))
+	}
+	if ids := sseIDs(inner.Body.String()); len(ids) != 2 {
+		t.Fatalf("wrapped flusher streamed %d events, want 2", len(ids))
+	}
+
+	req2 := signed(t, sess, http.MethodGet, "/poppy/conversations/"+convID+"/events", "", "")
+	req2.Header.Set("Accept", "text/event-stream")
+	nf := &nonFlushingWriter{}
+	mux.ServeHTTP(&unwrapWriter{w: nf}, req2)
+	if nf.code != http.StatusOK || nf.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("non-flusher got %d %q, want 200 application/json fallback", nf.code, nf.Header().Get("Content-Type"))
+	}
+}
+
+type failingWriter struct {
+	*httptest.ResponseRecorder
+	writes int
+}
+
+func (f *failingWriter) Write(_ []byte) (int, error) {
+	f.writes++
+	return 0, errors.New("broken pipe")
+}
+
+// SSE exits immediately when writing an event fails instead of draining further pages.
+func TestSSEExitsOnWriteError(t *testing.T) {
+	ag, v := newRegressionAgent(t)
+	st := &endlessStore{MemoryStore: conversations.NewMemoryStore()}
+	h := &conversations.Handler{Verifier: v, Store: st}
+	mux := http.NewServeMux()
+	h.Register(mux, "/poppy/conversations")
+	sess, _ := ag.NewSession(regressionAudience, "usr_sse_write_err")
+
+	req := signed(t, sess, http.MethodGet, "/poppy/conversations/cnv_fake/events", "", "")
+	req.Header.Set("Accept", "text/event-stream")
+	fw := &failingWriter{ResponseRecorder: httptest.NewRecorder()}
+	mux.ServeHTTP(fw, req)
+	if got := st.n.Load(); got != 1 {
+		t.Fatalf("stream read %d pages after write error, want 1", got)
+	}
+	if fw.writes != 1 {
+		t.Fatalf("stream attempted %d writes after error, want 1", fw.writes)
+	}
+}
+
+// Huge ?wait=N values must clamp to MaxWait instead of overflowing int64 duration
+// to a negative value and silently skipping the wait.
+func TestWaitDurationDoesNotOverflow(t *testing.T) {
+	ag, v := newRegressionAgent(t)
+	h := &conversations.Handler{
+		Verifier: v,
+		Store:    conversations.NewMemoryStore(),
+		MaxWait:  80 * time.Millisecond,
+	}
+	mux := http.NewServeMux()
+	h.Register(mux, "/poppy/conversations")
+	sess, _ := ag.NewSession(regressionAudience, "usr_wait_overflow")
+
+	convID := conversationID(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations",
+		`{"id":"wo1","message":{"author":{"type":"agent"},"text":"hi"}}`, "")))
+	var page conversations.EventsResponse
+	if err := json.Unmarshal(serve(mux, signed(t, sess, http.MethodGet, "/poppy/conversations/"+convID+"/events", "", "")).Body.Bytes(), &page); err != nil || page.Cursor == nil {
+		t.Fatalf("read events: %v", err)
+	}
+
+	start := time.Now()
+	rec := serve(mux, signed(t, sess, http.MethodGet, "/poppy/conversations/"+convID+"/events?wait=10000000000&cursor="+*page.Cursor, "", ""))
+	elapsed := time.Since(start)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d (%s), want 200", rec.Code, rec.Body)
+	}
+	if elapsed < 60*time.Millisecond {
+		t.Fatalf("elapsed = %v, want wait clamped to MaxWait (80ms), not skipped via int64 overflow", elapsed)
 	}
 }

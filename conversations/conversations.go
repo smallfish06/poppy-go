@@ -266,7 +266,9 @@ type Store interface {
 	// Returns *poppy.Error with conversation_not_found or invalid_cursor on failure.
 	ReadEvents(ctx context.Context, owner Owner, convID, cursor string, limit int) (*EventsResponse, error)
 
-	// Subscribe registers a notification channel signalled whenever events or state change on convID.
+	// Subscribe registers a notification channel signalled whenever events, state, or account
+	// binding change on convID (signalling on account binding lets open signed-out long polls
+	// and SSE streams re-check ownership promptly).
 	// The returned unsubscribe function MUST be called to avoid leaks.
 	Subscribe(convID string) (ch <-chan struct{}, unsubscribe func())
 }
@@ -359,11 +361,14 @@ func ownerErr(c *memConversation, owner Owner) error {
 	return nil
 }
 
-// bindAccountLocked makes c use owner's account if c uses none yet (§8.2). Call it only
-// after ownerErr passed and the request was accepted.
-func bindAccountLocked(c *memConversation, owner Owner) {
+// bindAccountLocked makes c use owner's account if c uses none yet (§8.2) and
+// wakes subscribers so open signed-out long polls and SSE streams re-check
+// ownership promptly even when no event was appended (e.g. a signed-in read or
+// replay). Call it only after ownerErr passed and the request was accepted.
+func (m *MemoryStore) bindAccountLocked(c *memConversation, owner Owner) {
 	if c != nil && c.owner.AccountID == "" && owner.AccountID != "" {
 		c.owner.AccountID = owner.AccountID
+		m.notifyLocked(c.id)
 	}
 }
 
@@ -432,8 +437,8 @@ func (m *MemoryStore) Start(_ context.Context, owner Owner, req StartRequest, ac
 		if err := ownerErr(c, owner); err != nil {
 			return "", CachedResponse{}, false, err
 		}
-		bindAccountLocked(parent, owner)
-		bindAccountLocked(c, owner)
+		m.bindAccountLocked(parent, owner)
+		m.bindAccountLocked(c, owner)
 		return rec.convID, rec.resp, false, nil
 	}
 
@@ -471,7 +476,7 @@ func (m *MemoryStore) Start(_ context.Context, owner Owner, req StartRequest, ac
 		})
 	}
 	if parent != nil {
-		bindAccountLocked(parent, owner)
+		m.bindAccountLocked(parent, owner)
 		parent.openDirect = convID
 		m.appendEventLocked(parent, Event{
 			Type:           EventTypeDirectOpened,
@@ -497,13 +502,13 @@ func (m *MemoryStore) AppendUserMessage(_ context.Context, owner Owner, convID s
 		return Event{}, CachedResponse{}, false, err
 	}
 	if rec != nil {
-		bindAccountLocked(c, owner)
+		m.bindAccountLocked(c, owner)
 		return Event{}, rec.resp, false, nil
 	}
 	if c.state.Closed {
 		return Event{}, CachedResponse{}, false, poppy.ConversationClosed("conversation is closed")
 	}
-	bindAccountLocked(c, owner)
+	m.bindAccountLocked(c, owner)
 
 	recorded := *req.Message
 	recorded.ID = req.ID
@@ -570,13 +575,13 @@ func (m *MemoryStore) RequestHandoff(_ context.Context, owner Owner, convID, req
 		return CachedResponse{}, err
 	}
 	if rec != nil {
-		bindAccountLocked(c, owner)
+		m.bindAccountLocked(c, owner)
 		return rec.resp, nil
 	}
 	if c.state.Closed {
 		return CachedResponse{}, poppy.ConversationClosed("conversation is closed")
 	}
-	bindAccountLocked(c, owner)
+	m.bindAccountLocked(c, owner)
 	if c.state.Handoff != HandoffPending && c.state.Responder != ResponderHuman {
 		c.state.Handoff = HandoffPending
 		m.appendEventLocked(c, Event{
@@ -603,13 +608,13 @@ func (m *MemoryStore) CancelHandoff(_ context.Context, owner Owner, convID, reqI
 		return CachedResponse{}, err
 	}
 	if rec != nil {
-		bindAccountLocked(c, owner)
+		m.bindAccountLocked(c, owner)
 		return rec.resp, nil
 	}
 	if c.state.Closed {
 		return CachedResponse{}, poppy.ConversationClosed("conversation is closed")
 	}
-	bindAccountLocked(c, owner)
+	m.bindAccountLocked(c, owner)
 	if c.state.Handoff == HandoffPending {
 		c.state.Handoff = HandoffNone
 		m.appendEventLocked(c, Event{
@@ -637,10 +642,10 @@ func (m *MemoryStore) Close(_ context.Context, owner Owner, convID, reqID, actio
 		return CachedResponse{}, err
 	}
 	if rec != nil {
-		bindAccountLocked(c, owner)
+		m.bindAccountLocked(c, owner)
 		return rec.resp, nil
 	}
-	bindAccountLocked(c, owner)
+	m.bindAccountLocked(c, owner)
 	if !c.state.Closed {
 		c.state.Closed = true
 		c.state.Working = false
@@ -683,7 +688,7 @@ func (m *MemoryStore) ReadEvents(_ context.Context, owner Owner, convID, cursor 
 		}
 		startIdx = idx + 1
 	}
-	bindAccountLocked(c, owner)
+	m.bindAccountLocked(c, owner)
 	if limit <= 0 || limit > MaxPageLimit {
 		limit = DefaultPageLimit
 	}
@@ -1076,7 +1081,14 @@ func (h *Handler) handleReadEvents(w http.ResponseWriter, r *http.Request, owner
 			poppy.InvalidRequest("wait must be a non-negative integer").WriteJSON(w)
 			return
 		}
-		waitDur = min(time.Duration(secs)*time.Second, h.maxWait())
+		maxWait := h.maxWait()
+		if secs == 0 {
+			waitDur = 0
+		} else if int64(secs) > int64(maxWait/time.Second) {
+			waitDur = maxWait
+		} else {
+			waitDur = min(time.Duration(secs)*time.Second, maxWait)
+		}
 	}
 
 	limit := DefaultPageLimit
@@ -1163,7 +1175,7 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, owner Owner, 
 		h.writeStoreError(w, err)
 		return
 	}
-	flusher, ok := w.(http.Flusher)
+	flusher, ok := unwrapFlusher(w)
 	if !ok {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -1183,7 +1195,7 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, owner Owner, 
 	// drain streams page and then keeps reading while has_more is true, so the client
 	// gets every event after cursor instead of one page per notification (§8.5, §8.6).
 	// It reports whether the stream should end: the conversation is closed after the
-	// last page, the request is gone, or a read failed.
+	// last page, the request is gone, a write failed, or a read failed.
 	drain := func(page *EventsResponse) bool {
 		for {
 			if r.Context().Err() != nil {
@@ -1191,11 +1203,16 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, owner Owner, 
 			}
 			prev := cursor
 			for _, ev := range page.Events {
+				if ev.ID == "" {
+					continue
+				}
 				b, err := json.Marshal(ev)
 				if err != nil {
 					continue
 				}
-				_, _ = fmt.Fprintf(w, "id: %s\ndata: %s\n\n", ev.ID, b)
+				if _, err := fmt.Fprintf(w, "id: %s\ndata: %s\n\n", ev.ID, b); err != nil {
+					return true
+				}
 				cursor = ev.ID
 			}
 			if cursor != prev {
@@ -1226,7 +1243,9 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, owner Owner, 
 		case <-r.Context().Done():
 			return
 		case <-heartbeat.C:
-			_, _ = io.WriteString(w, ": keep-alive\n\n")
+			if _, err := io.WriteString(w, ": keep-alive\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		case <-sub:
 			next, err := st.ReadEvents(r.Context(), owner, convID, cursor, MaxPageLimit)
@@ -1238,6 +1257,22 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, owner Owner, 
 			}
 		}
 	}
+}
+
+// unwrapFlusher finds an http.Flusher on w or any wrapped http.ResponseWriter
+// implementing Unwrap() http.ResponseWriter, matching http.ResponseController.
+func unwrapFlusher(w http.ResponseWriter) (http.Flusher, bool) {
+	for w != nil {
+		if f, ok := w.(http.Flusher); ok {
+			return f, true
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return nil, false
+		}
+		w = u.Unwrap()
+	}
+	return nil, false
 }
 
 func wantsSSE(accept string) bool {

@@ -378,3 +378,69 @@ func TestAccountChallengesCarryNoErrorCode(t *testing.T) {
 		t.Fatal("Handler changed the caller's AccountChallenges")
 	}
 }
+
+// A signed-out long poll wakes immediately with a 401 challenge when a signed-in
+// read-only GET /events binds the conversation without appending any new event.
+func TestLongPollEndsWhenSignedInReadBindsAccount(t *testing.T) {
+	ag, v := newRegressionAgent(t)
+	st := subscribeSignal{conversations.NewMemoryStore(), make(chan struct{}, 1)}
+	mux := newAccountMux(v, st)
+	sess, _ := ag.NewSession(regressionAudience, "usr_long_poll_read_bind")
+	convID := conversationID(t, requireStatus(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations", startBody("rb1"), "")), http.StatusCreated))
+	base := "/poppy/conversations/" + convID
+	cursor := *readEvents(t, serve(mux, signed(t, sess, http.MethodGet, base+"/events", "", ""))).Cursor
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req := signed(t, sess, http.MethodGet, base+"/events?wait=10&cursor="+cursor, "", "").WithContext(ctx)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- serve(mux, req) }()
+
+	select {
+	case <-st.subscribed:
+	case <-ctx.Done():
+		t.Fatal("long poll never started waiting")
+	}
+
+	// Bind the conversation via a read-only signed-in GET (no new event appended).
+	requireStatus(t, serve(mux, signed(t, sess, http.MethodGet, base+"/events", "", "A")), http.StatusOK)
+
+	select {
+	case rec := <-done:
+		requireChallenge(t, rec)
+	case <-ctx.Done():
+		t.Fatal("long poll kept waiting after a signed-in read bound the conversation")
+	}
+}
+
+// A signed-out SSE stream ends promptly when a signed-in read-only GET /events
+// binds the conversation without appending any new event.
+func TestStreamEndsWhenSignedInReadBindsAccount(t *testing.T) {
+	ag, v := newRegressionAgent(t)
+	mux := newAccountMux(v, conversations.NewMemoryStore())
+	sess, _ := ag.NewSession(regressionAudience, "usr_stream_read_bind")
+	convID := conversationID(t, requireStatus(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations", startBody("rb2"), "")), http.StatusCreated))
+	base := "/poppy/conversations/" + convID
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req := signed(t, sess, http.MethodGet, base+"/events", "", "").WithContext(ctx)
+	req.Header.Set("Accept", "text/event-stream")
+	rec := &flushSignal{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{})}
+	done := make(chan struct{})
+	go func() { defer close(done); mux.ServeHTTP(rec, req) }()
+
+	select {
+	case <-rec.flushed:
+	case <-ctx.Done():
+		t.Fatal("stream never started")
+	}
+
+	requireStatus(t, serve(mux, signed(t, sess, http.MethodGet, base+"/events", "", "A")), http.StatusOK)
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("signed-out stream stayed open after a signed-in read bound the conversation")
+	}
+}
