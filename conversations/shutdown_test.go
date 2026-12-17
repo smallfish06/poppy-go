@@ -299,3 +299,94 @@ func TestStreamsOpenedAfterShutdownEnd(t *testing.T) {
 		}
 	}
 }
+
+// MaxConcurrentResponders bounds the OnMessage calls running at once; a Responder over
+// the bound waits for a slot while its conversation already reports working.
+func TestMaxConcurrentResponders(t *testing.T) {
+	ag, v := newRegressionAgent(t)
+	started := make(chan string, 2)
+	gates := map[string]*gate{"q1": newGate(t), "q2": newGate(t)}
+	queued := make(chan string, 2)
+	h := &conversations.Handler{
+		Verifier:                v,
+		Store:                   conversations.NewMemoryStore(),
+		OnMessage:               gatedResponder(gates, started),
+		MaxConcurrentResponders: 1,
+	}
+	conversations.SetResponderQueuedHook(h, func(convID string) { queued <- convID })
+	mux := http.NewServeMux()
+	h.Register(mux, "/poppy/conversations")
+	sess, _ := ag.NewSession(regressionAudience, "usr_bounded")
+
+	requireStatus(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations", startBody("q1"), "")), http.StatusCreated)
+	if id := waitFor(t, started, "the first Responder"); id != "q1" {
+		t.Fatalf("first Responder ran for %s", id)
+	}
+	second := conversationID(t, requireStatus(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations", startBody("q2"), "")), http.StatusCreated))
+	if got := waitFor(t, queued, "the second Responder to wait for a slot"); got != second {
+		t.Fatalf("queued Responder is for %s, want %s", got, second)
+	}
+	if len(started) != 0 {
+		t.Fatal("second Responder started while the first held the only slot")
+	}
+	if !readEvents(t, serve(mux, signed(t, sess, http.MethodGet, "/poppy/conversations/"+second+"/events", "", ""))).Working {
+		t.Fatal("a conversation whose Responder waits for a slot must report working")
+	}
+
+	gates["q1"].open()
+	if id := waitFor(t, started, "the second Responder"); id != "q2" {
+		t.Fatalf("second Responder ran for %s", id)
+	}
+	gates["q2"].open()
+	if err := h.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown = %v", err)
+	}
+}
+
+// A Responder still waiting for a slot when Shutdown is called runs with its context
+// already cancelled, so every accepted message reaches OnMessage, and Shutdown waits
+// for it too.
+func TestShutdownRunsQueuedRespondersCancelled(t *testing.T) {
+	ag, v := newRegressionAgent(t)
+	first := newGate(t)
+	started := make(chan string, 2)
+	errs := make(chan error, 2)
+	queued := make(chan string, 1)
+	h := &conversations.Handler{
+		Verifier: v,
+		Store:    conversations.NewMemoryStore(),
+		OnMessage: func(ctx context.Context, _ *session.Result, _ string, msg conversations.Message, _ conversations.ReplyFunc) {
+			started <- msg.ID
+			if msg.ID == "x1" {
+				<-first.ch // ignores ctx
+			}
+			errs <- ctx.Err()
+		},
+		MaxConcurrentResponders: 1,
+	}
+	conversations.SetResponderQueuedHook(h, func(convID string) { queued <- convID })
+	mux := http.NewServeMux()
+	h.Register(mux, "/poppy/conversations")
+	sess, _ := ag.NewSession(regressionAudience, "usr_shutdown_queued")
+
+	requireStatus(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations", startBody("x1"), "")), http.StatusCreated)
+	waitFor(t, started, "the first Responder")
+	requireStatus(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations", startBody("x2"), "")), http.StatusCreated)
+	waitFor(t, queued, "the second Responder to wait for a slot")
+
+	if err := h.Shutdown(doneContext()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Shutdown with Responders pending and a done context = %v, want context.Canceled", err)
+	}
+	first.open()
+	if err := h.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown = %v", err)
+	}
+	if id := waitFor(t, started, "the queued Responder"); id != "x2" {
+		t.Fatalf("queued Responder ran for %s", id)
+	}
+	for range 2 {
+		if err := waitFor(t, errs, "a Responder's context error"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Responder context error = %v, want context.Canceled", err)
+		}
+	}
+}

@@ -879,17 +879,30 @@ type Handler struct {
 	// BasePath is the mount prefix stripped before routing (e.g. "/poppy/conversations").
 	BasePath string
 
+	// MaxConcurrentResponders bounds how many OnMessage calls run at once, across all
+	// conversations; 0 (the default) means no bound. A message accepted while the bound
+	// is reached is still answered as usual and its conversation is working (§8.7); its
+	// Responder waits until a running one returns. Responders still waiting when
+	// Shutdown is called run with their context already cancelled, so every accepted
+	// message reaches OnMessage. Set it before the Handler serves.
+	MaxConcurrentResponders int
+
 	storeOnce sync.Once
 
 	lifecycleOnce sync.Once
 	baseCtx       context.Context    // passed to OnMessage; Shutdown cancels it
 	cancelBase    context.CancelFunc // cancels baseCtx
 	idle          chan struct{}      // closed once stopped and pending == 0
+	slots         chan struct{}      // one per running Responder; nil when unbounded
 
 	workingMu sync.Mutex // guards working, stopped and pending
 	working   map[string]*workingEntry
 	stopped   bool // Shutdown was called
 	pending   int  // Responders reserved and not yet finished
+
+	// onResponderQueued, a test hook (export_test.go), is called when a Responder starts
+	// waiting for a MaxConcurrentResponders slot.
+	onResponderQueued func(convID string)
 }
 
 // workingEntry counts the Responders running on one conversation, so that working is
@@ -953,12 +966,15 @@ func (h *Handler) store() Store {
 	return h.Store
 }
 
-// initLifecycle sets up, once, the context Responders run with and the channel
-// Shutdown waits on.
+// initLifecycle sets up, once, the context Responders run with, the channel Shutdown
+// waits on and the MaxConcurrentResponders slots.
 func (h *Handler) initLifecycle() {
 	h.lifecycleOnce.Do(func() {
 		h.baseCtx, h.cancelBase = context.WithCancel(context.Background())
 		h.idle = make(chan struct{})
+		if n := h.MaxConcurrentResponders; n > 0 {
+			h.slots = make(chan struct{}, n)
+		}
 	})
 }
 
@@ -1397,6 +1413,17 @@ func (h *Handler) dispatchResponder(sess *session.Result, convID string, userMsg
 				h.reportResponderPanic(convID, r)
 			}
 		}()
+		if h.slots != nil {
+			select {
+			case h.slots <- struct{}{}:
+			default:
+				if h.onResponderQueued != nil {
+					h.onResponderQueued(convID)
+				}
+				h.slots <- struct{}{}
+			}
+			defer func() { <-h.slots }()
+		}
 		reply := func(rctx context.Context, msg Message) error {
 			_, err := st.AppendCompanyMessage(rctx, convID, msg)
 			return err
