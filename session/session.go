@@ -29,6 +29,9 @@ const (
 
 	// DefaultClockSkew is the default clock skew allowance for iat/exp checks.
 	DefaultClockSkew = 30 * time.Second
+
+	// DefaultSessionTTL is the default idle retention duration for MemoryStore session records.
+	DefaultSessionTTL = 24 * time.Hour
 )
 
 var (
@@ -77,18 +80,26 @@ type delegatedBinding struct {
 	exp    time.Time
 }
 
-// MemoryStore is a concurrency-safe in-memory Store with TTL pruning.
+// MemoryStore is a concurrency-safe in-memory Store with TTL pruning for both
+// session records and delegated-key bindings.
 type MemoryStore struct {
+	// SessionTTL controls how long idle or ended session records are retained
+	// before lazy or explicit pruning. Zero defaults to DefaultSessionTTL (24h);
+	// a negative value disables session pruning.
+	SessionTTL time.Duration
+
 	Now func() time.Time
 
 	mu           sync.Mutex
 	sessions     map[string]Record
 	delegatedKey map[string]delegatedBinding
+	lastPrune    time.Time
 }
 
 // NewMemoryStore creates an in-memory Session Store.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
+		SessionTTL:   DefaultSessionTTL,
 		Now:          time.Now,
 		sessions:     make(map[string]Record),
 		delegatedKey: make(map[string]delegatedBinding),
@@ -102,22 +113,69 @@ func (m *MemoryStore) nowTime() time.Time {
 	return time.Now()
 }
 
+func (m *MemoryStore) sessionTTL() time.Duration {
+	if m.SessionTTL == 0 {
+		return DefaultSessionTTL
+	}
+	return m.SessionTTL
+}
+
+func (m *MemoryStore) pruneLocked(now time.Time) int {
+	removed := 0
+	if ttl := m.sessionTTL(); ttl > 0 {
+		for k, rec := range m.sessions {
+			if now.Sub(rec.UpdatedAt) >= ttl {
+				delete(m.sessions, k)
+				removed++
+			}
+		}
+	}
+	for k, b := range m.delegatedKey {
+		if !now.Before(b.exp) {
+			delete(m.delegatedKey, k)
+			removed++
+		}
+	}
+	m.lastPrune = now
+	return removed
+}
+
+func (m *MemoryStore) maybePruneLocked(now time.Time) {
+	if len(m.sessions) > 4096 || len(m.delegatedKey) > 4096 || (!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
+		m.pruneLocked(now)
+	} else if m.lastPrune.IsZero() {
+		m.lastPrune = now
+	}
+}
+
+// Prune removes expired session records and delegated-key bindings and returns the count removed.
+func (m *MemoryStore) Prune() int {
+	now := m.nowTime()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pruneLocked(now)
+}
+
 // LookupOrCreate implements Store.LookupOrCreate in memory.
 func (m *MemoryStore) LookupOrCreate(_ context.Context, key Key, agentID string) (Record, bool, error) {
 	now := m.nowTime()
 	mapKey := key.ClientID + "\x00" + key.SID
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.maybePruneLocked(now)
 	if rec, ok := m.sessions[mapKey]; ok {
-		if rec.Ended {
+		if ttl := m.sessionTTL(); ttl <= 0 || now.Sub(rec.UpdatedAt) < ttl {
+			if rec.Ended {
+				return rec, false, nil
+			}
+			if rec.Key.UserID != key.UserID || rec.AgentID != agentID {
+				return rec, false, errors.New("session identity mismatch (sub or agent_id changed)")
+			}
+			rec.UpdatedAt = now
+			m.sessions[mapKey] = rec
 			return rec, false, nil
 		}
-		if rec.Key.UserID != key.UserID || rec.AgentID != agentID {
-			return rec, false, errors.New("session identity mismatch (sub or agent_id changed)")
-		}
-		rec.UpdatedAt = now
-		m.sessions[mapKey] = rec
-		return rec, false, nil
+		delete(m.sessions, mapKey)
 	}
 	rec := Record{
 		Key:       key,
@@ -135,6 +193,7 @@ func (m *MemoryStore) End(_ context.Context, clientID, sid string) error {
 	mapKey := clientID + "\x00" + sid
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.maybePruneLocked(now)
 	rec := m.sessions[mapKey]
 	rec.Key.ClientID = clientID
 	rec.Key.SID = sid
@@ -150,13 +209,7 @@ func (m *MemoryStore) BindDelegatedKey(_ context.Context, clientID, keyThumbprin
 	mapKey := clientID + "\x00" + keyThumbprint
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.delegatedKey) > 4096 {
-		for k, b := range m.delegatedKey {
-			if !now.Before(b.exp) {
-				delete(m.delegatedKey, k)
-			}
-		}
-	}
+	m.maybePruneLocked(now)
 	if b, ok := m.delegatedKey[mapKey]; ok && now.Before(b.exp) {
 		if b.userID != userID {
 			return true, nil
@@ -193,6 +246,7 @@ type Result struct {
 }
 
 // Verifier verifies incoming Poppy-Session and Poppy-Version headers per Poppy 1.0 §5.2–§5.3.
+// Use by pointer only (holds internal synchronization state).
 type Verifier struct {
 	// Audience is the Company's identifier (§3.2): its OAuth issuer URL, or
 	// "https://{organization.domain}" (lowercase host, no trailing slash) when issuerless.
@@ -205,7 +259,7 @@ type Verifier struct {
 	// used by VerifyRequest when behind TLS-terminating reverse proxies.
 	PublicBaseURL string
 
-	// Fetcher resolves the Personal Agent's CIMD and jwks_uri. Defaults to identity.NewHTTPFetcher().
+	// Fetcher resolves the Personal Agent's CIMD and jwks_uri. Defaults to identity.DefaultFetcher().
 	Fetcher identity.Fetcher
 
 	// Store tracks session continuity, ended sessions, and delegated-key user bindings.
@@ -213,7 +267,7 @@ type Verifier struct {
 	Store Store
 
 	// Replay rejects reused Session JWT jti values within the iat acceptance window.
-	// Optional per §5.3 ("MAY reject a reused jti"), strongly recommended in production.
+	// Defaults to an in-memory identity.MemoryReplayStore; set to identity.NoopReplayStore to disable.
 	Replay identity.ReplayStore
 
 	// MaxAge sets how old a Session JWT's iat may be. Defaults to 1 minute (§5.3).
@@ -227,6 +281,21 @@ type Verifier struct {
 
 	// Now overrides time.Now for deterministic tests.
 	Now func() time.Time
+
+	replayOnce sync.Once
+}
+
+func (v *Verifier) replayStore() identity.ReplayStore {
+	v.replayOnce.Do(func() {
+		if v.Replay == nil {
+			store := identity.NewMemoryReplayStore()
+			if v.Now != nil {
+				store.Now = v.Now
+			}
+			v.Replay = store
+		}
+	})
+	return v.Replay
 }
 
 type sessionPayload struct {
@@ -258,12 +327,14 @@ type delegationPayload struct {
 }
 
 // VerifyRequest extracts RequestInput from r and calls Verify.
-func (v *Verifier) VerifyRequest(r *http.Request) (*Result, *poppy.Error) {
+// On failure the returned error is a *poppy.Error (extractable via errors.AsType[*poppy.Error]).
+func (v *Verifier) VerifyRequest(r *http.Request) (*Result, error) {
 	return v.Verify(r.Context(), poppy.RequestInputFromHTTP(r, v.PublicBaseURL))
 }
 
 // Verify validates a framework-neutral HTTP RequestInput against Poppy 1.0 §3.4 and §5.2–§5.3.
-func (v *Verifier) Verify(ctx context.Context, req poppy.RequestInput) (*Result, *poppy.Error) {
+// On failure the returned error is a *poppy.Error (extractable via errors.AsType[*poppy.Error]).
+func (v *Verifier) Verify(ctx context.Context, req poppy.RequestInput) (*Result, error) {
 	if v == nil || strings.TrimSpace(v.Audience) == "" {
 		return nil, poppy.InvalidSession("session verifier missing audience")
 	}
@@ -384,7 +455,7 @@ func (v *Verifier) Verify(ctx context.Context, req poppy.RequestInput) (*Result,
 	// Resolve root key from Personal Agent's verified CIMD + jwks_uri and verify delegation signature.
 	fetcher := v.Fetcher
 	if fetcher == nil {
-		fetcher = identity.NewHTTPFetcher()
+		fetcher = identity.DefaultFetcher()
 	}
 	rootPub, clientMeta, err := fetcher.FetchKey(ctx, sClaims.Iss, dlgTok.Header.Kid)
 	if err != nil {
@@ -471,9 +542,9 @@ func (v *Verifier) Verify(ctx context.Context, req poppy.RequestInput) (*Result,
 		return nil, poppy.InvalidSession("Session JWT must not include ath without an access token")
 	}
 
-	// Step 6: Replay check on Session JWT jti (optional Store).
-	if v.Replay != nil {
-		replayed, err := v.Replay.CheckAndRemember(ctx, "session:"+sClaims.Iss, sClaims.JTI, maxAge+2*skew)
+	// Step 6: Replay check on Session JWT jti (enabled by default; set Replay to identity.NoopReplayStore to disable).
+	if replay := v.replayStore(); replay != nil {
+		replayed, err := replay.CheckAndRemember(ctx, "session:"+sClaims.Iss, sClaims.JTI, maxAge+2*skew)
 		if err != nil {
 			return nil, poppy.InvalidSession("session replay check failed", err)
 		}
@@ -580,12 +651,16 @@ func (v *Verifier) Middleware(opts ...MiddlewareOption) func(http.Handler) http.
 				next.ServeHTTP(w, r)
 				return
 			}
-			res, perr := v.VerifyRequest(r)
-			if perr != nil {
+			res, err := v.VerifyRequest(r)
+			if err != nil {
+				pe, ok := errors.AsType[*poppy.Error](err)
+				if !ok {
+					pe = poppy.InvalidSession("session verification failed", err)
+				}
 				if cfg.onError != nil {
-					cfg.onError(w, r, perr)
+					cfg.onError(w, r, pe)
 				} else {
-					perr.WriteJSON(w)
+					pe.WriteJSON(w)
 				}
 				return
 			}

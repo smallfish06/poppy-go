@@ -122,3 +122,47 @@ func TestRejectDisallowedHeadersAndAudArray(t *testing.T) {
 		t.Fatalf("ParseSingleAudience = (%q, %v)", aud, err)
 	}
 }
+
+func TestCanonicalRSAThumbprint(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := FromPublicKey(&rsaKey.PublicKey, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTP, err := Thumbprint(&canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-canonical RSA JWK with leading 0x00 octets in n and e (e.g. signed BigInteger)
+	// must produce the exact same RFC 7638 thumbprint.
+	nWithZero := append([]byte{0x00}, rsaKey.N.Bytes()...)
+	eWithZero := []byte{0x00, 0x01, 0x00, 0x01} // 65537 with leading zero
+	padded := JWK{
+		Kty: "RSA",
+		N:   base64.RawURLEncoding.EncodeToString(nWithZero),
+		E:   base64.RawURLEncoding.EncodeToString(eWithZero),
+	}
+	gotTP, err := Thumbprint(&padded)
+	if err != nil {
+		t.Fatalf("Thumbprint(padded RSA) error: %v", err)
+	}
+	if gotTP != wantTP {
+		t.Fatalf("padded RSA thumbprint = %q, want canonical %q", gotTP, wantTP)
+	}
+
+	// Excessively zero-padded modulus must be rejected.
+	hugeN := make([]byte, 600)
+	copy(hugeN[len(hugeN)-len(rsaKey.N.Bytes()):], rsaKey.N.Bytes())
+	oversized := JWK{
+		Kty: "RSA",
+		N:   base64.RawURLEncoding.EncodeToString(hugeN),
+		E:   canonical.E,
+	}
+	if _, err := oversized.PublicKey(); err == nil {
+		t.Fatal("expected oversized zero-padded RSA modulus to be rejected")
+	}
+}

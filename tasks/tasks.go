@@ -286,9 +286,13 @@ func Handler(verifier *session.Verifier, provider Provider) http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		sess, perr := verifier.VerifyRequest(r)
-		if perr != nil {
-			perr.WriteJSON(w)
+		sess, err := verifier.VerifyRequest(r)
+		if err != nil {
+			if pe, ok := errors.AsType[*poppy.Error](err); ok {
+				pe.WriteJSON(w)
+			} else {
+				poppy.InvalidSession("session verification failed", err).WriteJSON(w)
+			}
 			return
 		}
 		resp, err := provider(r.Context(), sess)
@@ -327,9 +331,13 @@ func FeedbackHandler(verifier *session.Verifier, receiver FeedbackReceiver) http
 			return
 		}
 		// Verify Session header before inspecting body (spec 5.3 / session.invalid-everywhere).
-		sess, perr := verifier.VerifyRequest(r)
-		if perr != nil {
-			perr.WriteJSON(w)
+		sess, err := verifier.VerifyRequest(r)
+		if err != nil {
+			if pe, ok := errors.AsType[*poppy.Error](err); ok {
+				pe.WriteJSON(w)
+			} else {
+				poppy.InvalidSession("session verification failed", err).WriteJSON(w)
+			}
 			return
 		}
 

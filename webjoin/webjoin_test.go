@@ -200,3 +200,34 @@ func TestDefaultStoreSharedUnderConcurrency(t *testing.T) {
 		}
 	}
 }
+
+func TestMemoryStorePruneAndDeleteOnConsume(t *testing.T) {
+	cur := time.Unix(1790900000, 0)
+	st := webjoin.NewMemoryStore()
+	st.Now = func() time.Time { return cur }
+
+	var hash [32]byte
+	hash[0] = 0x42
+	if err := st.Issue(t.Context(), "code-exp", hash, cur.Add(30*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Issue(t.Context(), "code-consume", hash, cur.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Authorize(t.Context(), "code-consume", webjoin.Authorization{UserID: "usr_1"}); err != nil {
+		t.Fatal(err)
+	}
+	if auth, err := st.Consume(t.Context(), "code-consume", hash); err != nil || auth == nil || auth.UserID != "usr_1" {
+		t.Fatalf("Consume = (%+v, %v)", auth, err)
+	}
+	// Consumed code is deleted immediately; second consume fails.
+	if _, err := st.Consume(t.Context(), "code-consume", hash); err == nil {
+		t.Fatal("expected second Consume to fail")
+	}
+
+	// Only the expired unconsumed entry remains to be pruned.
+	cur = cur.Add(time.Minute)
+	if removed := st.Prune(); removed != 1 {
+		t.Fatalf("Prune() = %d, want 1", removed)
+	}
+}

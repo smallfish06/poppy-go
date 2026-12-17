@@ -134,7 +134,7 @@ func (k *JWK) PublicKey() (crypto.PublicKey, error) {
 
 	case "RSA":
 		nb, err := decodeB64URL(k.N)
-		if err != nil || len(nb) == 0 {
+		if err != nil || len(nb) == 0 || len(nb) > maxRSABits/8+1 {
 			return nil, errors.New("invalid RSA modulus n")
 		}
 		eb, err := decodeB64URL(k.E)
@@ -224,19 +224,31 @@ func FromPublicKey(pub crypto.PublicKey, kid string) (JWK, error) {
 	}
 }
 
-// Thumbprint computes the RFC 7638 SHA-256 JWK thumbprint (base64url, 43 chars).
+// Thumbprint computes the canonical RFC 7638 SHA-256 JWK thumbprint (base64url, 43 chars).
+// EC coordinates and RSA Base64urlUInt values (n, e) are re-encoded from the validated
+// public key so non-canonical representations (e.g. leading zero octets in RSA n or e)
+// always yield the same thumbprint.
 func Thumbprint(k *JWK) (string, error) {
-	if _, err := k.PublicKey(); err != nil {
+	pub, err := k.PublicKey()
+	if err != nil {
 		return "", err
 	}
 	var canonical string
-	switch k.Kty {
-	case "EC":
-		canonical = fmt.Sprintf(`{"crv":%q,"kty":"EC","x":%q,"y":%q}`, k.Crv, k.X, k.Y)
-	case "RSA":
-		canonical = fmt.Sprintf(`{"e":%q,"kty":"RSA","n":%q}`, k.E, k.N)
+	switch pk := pub.(type) {
+	case *ecdsa.PublicKey:
+		raw, err := pk.Bytes()
+		if err != nil || len(raw) != 65 || raw[0] != 0x04 {
+			return "", errors.New("invalid ECDSA P-256 public key")
+		}
+		x := base64.RawURLEncoding.EncodeToString(raw[1:33])
+		y := base64.RawURLEncoding.EncodeToString(raw[33:65])
+		canonical = fmt.Sprintf(`{"crv":"P-256","kty":"EC","x":%q,"y":%q}`, x, y)
+	case *rsa.PublicKey:
+		n := base64.RawURLEncoding.EncodeToString(pk.N.Bytes())
+		e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pk.E)).Bytes())
+		canonical = fmt.Sprintf(`{"e":%q,"kty":"RSA","n":%q}`, e, n)
 	default:
-		return "", fmt.Errorf("unsupported kty %q for thumbprint", k.Kty)
+		return "", fmt.Errorf("unsupported public key type %T for thumbprint", pub)
 	}
 	sum := sha256.Sum256([]byte(canonical))
 	return base64.RawURLEncoding.EncodeToString(sum[:]), nil

@@ -72,9 +72,8 @@ verifier := &session.Verifier{
 	Audience:          "https://example.com",
 	SupportedVersions: []string{poppy.ProtocolVersion},
 	PublicBaseURL:     "https://api.example.com",
-	Fetcher:           identity.NewHTTPFetcher(),
 	Store:             session.NewMemoryStore(),
-	Replay:            identity.NewMemoryReplayStore(),
+	// Fetcher defaults to identity.DefaultFetcher(); Replay defaults to an in-memory ReplayStore.
 }
 
 mux.Handle("/v1/orders", verifier.Middleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -87,7 +86,7 @@ mux.Handle("/v1/orders", verifier.Middleware()(http.HandlerFunc(func(w http.Resp
 Framework-neutral (e.g., **Fiber v3**, Gin, Echo — no `*http.Request` conversion):
 
 ```go
-res, perr := verifier.Verify(ctx, poppy.RequestInput{
+res, err := verifier.Verify(ctx, poppy.RequestInput{
 	Method:              c.Method(),
 	URL:                 "https://agent.example.com" + c.Path(),
 	SessionHeader:       c.Get(poppy.HeaderSession),
@@ -95,8 +94,11 @@ res, perr := verifier.Verify(ctx, poppy.RequestInput{
 	ExtensionsHeader:    c.Get(poppy.HeaderExtensions),
 	AuthorizationHeader: c.Get(poppy.HeaderAuthorization),
 })
-if perr != nil {
-	return c.Status(perr.StatusCode()).JSON(perr)
+if err != nil {
+	if pe, ok := errors.AsType[*poppy.Error](err); ok {
+		return c.Status(pe.StatusCode()).JSON(pe)
+	}
+	return c.SendStatus(fiber.StatusBadRequest)
 }
 ```
 
@@ -190,7 +192,8 @@ go test -race -cover ./...
 ## Security Design
 
 - **Zero third-party dependencies**: pure Go `crypto/ecdsa`, `crypto/rsa`, `crypto/sha256`, `crypto/sha512`, and `net/http`.
-- **Strict JWS enforcement**: accepts only `ES256` (P-256) for `poppy-session+jwt`, and `ES256` / `PS384` (RSA 2048–4096 bits, PSS salt length 48) for delegations, client assertions, and DPoP proofs. Rejects `alg: none`, symmetric `HS*`, `RS256`, `jku`/`x5u`/`x5c`, private JWK fields, and array `aud`.
+- **Strict JWS enforcement**: accepts only `ES256` (P-256) for `poppy-session+jwt`, and `ES256` / `PS384` (RSA 2048–4096 bits, PSS salt length 48) for delegations, client assertions, and DPoP proofs. Computes canonical RFC 7638 thumbprints from parsed keys and rejects `alg: none`, symmetric `HS*`, `RS256`, `jku`/`x5u`/`x5c`, private JWK fields, and array `aud`.
+- **Safe by default**: JTI replay protection is enabled by default on `identity.AssertionVerifier`, `session.Verifier`, and `dpop.Verifier` (pass `identity.NoopReplayStore` to opt out); default verifiers share `identity.DefaultFetcher()`; in-memory stores support TTL pruning; open SSE streams continuously re-validate Session state, delegation expiry, and access tokens.
 - **SSRF protection by default**: `identity.NewSafeTransport(false)` validates resolved IPs at dial time and refuses loopback, RFC 1918 private, CGNAT, link-local, multicast, unspecified, documentation, benchmarking, and reserved destinations, plus IPv6 transition ranges (6to4, Teredo, local-use NAT64, and NAT64/IPv4-mapped non-public targets). It ignores `HTTP_PROXY`/`HTTPS_PROXY`, so the check always applies to the real destination. `client_id` metadata fetches never follow redirects (§4.1).
 - **Distributed-ready interfaces**: swap `identity.ReplayStore`, `session.Store`, `webjoin.Store`, and `conversations.Store` with Redis/Postgres implementations for multi-replica production deployments.
 

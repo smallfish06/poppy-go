@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/smallfish06/poppy-go"
@@ -59,8 +60,10 @@ type VerifyOptions struct {
 }
 
 // Verifier verifies RFC 9449 DPoP proofs (ES256 and PS384).
+// Use by pointer only (holds internal synchronization state).
 type Verifier struct {
 	// Replay rejects reused DPoP proof jti values within the iat acceptance window.
+	// Defaults to an in-memory identity.MemoryReplayStore; set to identity.NoopReplayStore to disable.
 	Replay identity.ReplayStore
 	// MaxAge sets how old a DPoP proof's iat may be. Defaults to 1 minute.
 	MaxAge time.Duration
@@ -68,6 +71,21 @@ type Verifier struct {
 	ClockSkew time.Duration
 	// Now overrides time.Now for deterministic testing.
 	Now func() time.Time
+
+	replayOnce sync.Once
+}
+
+func (v *Verifier) replayStore() identity.ReplayStore {
+	v.replayOnce.Do(func() {
+		if v.Replay == nil {
+			store := identity.NewMemoryReplayStore()
+			if v.Now != nil {
+				store.Now = v.Now
+			}
+			v.Replay = store
+		}
+	})
+	return v.Replay
 }
 
 type dpopPayload struct {
@@ -151,7 +169,7 @@ func (v *Verifier) Verify(ctx context.Context, rawProof, method, rawURL string, 
 		}
 		maxAge = v.MaxAge
 		skew = v.ClockSkew
-		replay = v.Replay
+		replay = v.replayStore()
 	}
 	if maxAge <= 0 {
 		maxAge = DefaultMaxAge

@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -140,8 +141,10 @@ func TestSessionLifecycleES256AndPS384(t *testing.T) {
 			}
 
 			// 4. Replay of exact req3 Session JWT must fail.
-			if _, perr := v.VerifyRequest(req3); perr == nil || perr.Code != poppy.CodeInvalidSession {
-				t.Fatalf("expected invalid_session on replay, got %v", perr)
+			if _, err := v.VerifyRequest(req3); err == nil {
+				t.Fatal("expected invalid_session on replay, got nil")
+			} else if pe, ok := errors.AsType[*poppy.Error](err); !ok || pe.Code != poppy.CodeInvalidSession {
+				t.Fatalf("expected invalid_session on replay, got %v", err)
 			}
 
 			// 5. Ending session causes subsequent request to fail with session_ended.
@@ -152,8 +155,10 @@ func TestSessionLifecycleES256AndPS384(t *testing.T) {
 			if err := sess.SignRequest(req4); err != nil {
 				t.Fatal(err)
 			}
-			if _, perr := v.VerifyRequest(req4); perr == nil || perr.Code != poppy.CodeSessionEnded {
-				t.Fatalf("expected session_ended, got %v", perr)
+			if _, err := v.VerifyRequest(req4); err == nil {
+				t.Fatal("expected session_ended, got nil")
+			} else if pe, ok := errors.AsType[*poppy.Error](err); !ok || pe.Code != poppy.CodeSessionEnded {
+				t.Fatalf("expected session_ended, got %v", err)
 			}
 		})
 	}
@@ -441,12 +446,16 @@ func TestSessionAdversarialNegativeCases(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			v := makeVerifier()
-			_, perr := v.Verify(t.Context(), tc.build())
-			if perr == nil {
+			_, err := v.Verify(t.Context(), tc.build())
+			if err == nil {
 				t.Fatalf("expected error %s, got nil", tc.wantCode)
 			}
-			if perr.Code != tc.wantCode {
-				t.Fatalf("got code %q (%s), want %q", perr.Code, perr.Description, tc.wantCode)
+			pe, ok := errors.AsType[*poppy.Error](err)
+			if !ok {
+				t.Fatalf("expected *poppy.Error, got %T: %v", err, err)
+			}
+			if pe.Code != tc.wantCode {
+				t.Fatalf("got code %q (%s), want %q", pe.Code, pe.Description, tc.wantCode)
 			}
 		})
 	}
@@ -454,21 +463,23 @@ func TestSessionAdversarialNegativeCases(t *testing.T) {
 	// Same delegated key must NOT be allowed to sign for a second User ID (§5.2).
 	v := makeVerifier()
 	p1 := basePayload()
-	if _, perr := v.Verify(t.Context(), poppy.RequestInput{
+	if _, err := v.Verify(t.Context(), poppy.RequestInput{
 		Method: "GET", URL: baseURL, VersionHeader: "1.0",
 		SessionHeader: signCustom(baseHeader(), p1, dk.PrivateKey),
-	}); perr != nil {
-		t.Fatalf("first user failed: %v", perr)
+	}); err != nil {
+		t.Fatalf("first user failed: %v", err)
 	}
 	p2 := basePayload()
 	p2["sid"] = "sid_different_1234567890123456"
 	p2["sub"] = "usr_2"
 	p2["jti"] = "jti_different_1234567890123456"
-	if _, perr := v.Verify(t.Context(), poppy.RequestInput{
+	if _, err := v.Verify(t.Context(), poppy.RequestInput{
 		Method: "GET", URL: baseURL, VersionHeader: "1.0",
 		SessionHeader: signCustom(baseHeader(), p2, dk.PrivateKey),
-	}); perr == nil || perr.Code != poppy.CodeInvalidSession {
-		t.Fatalf("expected delegated key cross-user rejection, got %v", perr)
+	}); err == nil {
+		t.Fatal("expected delegated key cross-user rejection, got nil")
+	} else if pe, ok := errors.AsType[*poppy.Error](err); !ok || pe.Code != poppy.CodeInvalidSession {
+		t.Fatalf("expected delegated key cross-user rejection, got %v", err)
 	}
 }
 
@@ -516,5 +527,75 @@ func TestSessionMiddlewareRequiredAndOptional(t *testing.T) {
 	reqWrapped.ServeHTTP(rec3, r)
 	if rec3.Code != http.StatusOK || rec3.Header().Get("X-User") != "usr_mw" {
 		t.Fatalf("middleware signed request failed: status=%d user=%q", rec3.Code, rec3.Header().Get("X-User"))
+	}
+}
+
+func TestSessionVerifierUntypedNilErrorAndDefaultReplay(t *testing.T) {
+	now := time.Unix(1790900000, 0)
+	ag, fetcher := setupStaticAgent(t, nil, now)
+	sess, err := ag.NewSession("https://company.example", "usr_replay_default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://api.company.example/v1/items", nil)
+	if err := sess.SignRequest(req); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replay is nil -> replay protection is ON by default, and VerifyRequest returns untyped nil error.
+	v := &session.Verifier{
+		Audience:      "https://company.example",
+		PublicBaseURL: "https://api.company.example",
+		Fetcher:       fetcher,
+		Now:           func() time.Time { return now },
+	}
+	var verifyErr error
+	if _, verifyErr = v.VerifyRequest(req); verifyErr != nil {
+		t.Fatalf("first VerifyRequest returned error: %v", verifyErr)
+	}
+	if _, err := v.VerifyRequest(req); err == nil {
+		t.Fatal("expected default-on replay protection to reject replayed Session JWT")
+	}
+
+	// NoopReplayStore explicitly opts out.
+	vNoop := &session.Verifier{
+		Audience:      "https://company.example",
+		PublicBaseURL: "https://api.company.example",
+		Fetcher:       fetcher,
+		Replay:        identity.NoopReplayStore,
+		Now:           func() time.Time { return now },
+	}
+	for i := range 2 {
+		if _, err := vNoop.VerifyRequest(req); err != nil {
+			t.Fatalf("NoopReplayStore attempt %d failed: %v", i+1, err)
+		}
+	}
+}
+
+func TestSessionMemoryStoreTTLPruning(t *testing.T) {
+	cur := time.Unix(1790900000, 0)
+	st := session.NewMemoryStore()
+	st.SessionTTL = 2 * time.Minute
+	st.Now = func() time.Time { return cur }
+
+	key := session.Key{ClientID: "https://agent.example/agent.json", SID: "sid_ttl_1234567890123456", UserID: "usr_ttl"}
+	if _, created, err := st.LookupOrCreate(t.Context(), key, ""); err != nil || !created {
+		t.Fatalf("first LookupOrCreate = (%v, %v), want (true, nil)", created, err)
+	}
+	if conflict, err := st.BindDelegatedKey(t.Context(), key.ClientID, "tp_1", key.UserID, cur.Add(time.Minute)); err != nil || conflict {
+		t.Fatalf("BindDelegatedKey = (%v, %v), want (false, nil)", conflict, err)
+	}
+	if removed := st.Prune(); removed != 0 {
+		t.Fatalf("Prune before expiry removed %d, want 0", removed)
+	}
+
+	// Advance past both delegated key expiry (1m) and SessionTTL (2m).
+	cur = cur.Add(3 * time.Minute)
+	if removed := st.Prune(); removed != 2 {
+		t.Fatalf("Prune after expiry removed %d, want 2 (1 session + 1 delegated key)", removed)
+	}
+	// Session is treated as new again after TTL expiry.
+	if _, created, err := st.LookupOrCreate(t.Context(), key, ""); err != nil || !created {
+		t.Fatalf("LookupOrCreate after TTL expiry = (%v, %v), want (true, nil)", created, err)
 	}
 }

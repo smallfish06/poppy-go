@@ -202,9 +202,21 @@ type HTTPFetcher struct {
 	minRefreshInterval time.Duration
 	now                func() time.Time
 
-	mu        sync.RWMutex
-	metaCache map[string]cachedMetadata
-	jwksCache map[string]cachedJWKS
+	mu            sync.RWMutex
+	metaCache     map[string]cachedMetadata
+	jwksCache     map[string]cachedJWKS
+	lastMetaPrune time.Time
+	lastJWKSPrune time.Time
+}
+
+var defaultHTTPFetcher = sync.OnceValue(func() *HTTPFetcher {
+	return NewHTTPFetcher()
+})
+
+// DefaultFetcher returns the process-wide default production-safe HTTPFetcher
+// shared by verifiers whose Fetcher field is left nil.
+func DefaultFetcher() *HTTPFetcher {
+	return defaultHTTPFetcher()
 }
 
 // NewHTTPFetcher constructs a production-safe CIMD & JWKS fetcher.
@@ -393,6 +405,14 @@ func (f *HTTPFetcher) FetchMetadata(ctx context.Context, clientID string) (*Clie
 	}
 	if f.cacheTTL > 0 {
 		f.mu.Lock()
+		if len(f.metaCache) >= 1024 || now.Sub(f.lastMetaPrune) >= f.cacheTTL {
+			for k, e := range f.metaCache {
+				if !now.Before(e.expiresAt) {
+					delete(f.metaCache, k)
+				}
+			}
+			f.lastMetaPrune = now
+		}
 		f.metaCache[clientID] = cachedMetadata{meta: &meta, expiresAt: now.Add(f.cacheTTL)}
 		f.mu.Unlock()
 	}
@@ -476,6 +496,14 @@ func (f *HTTPFetcher) lookupJWKSKey(ctx context.Context, jwksURI, kid string, fo
 	}
 	if f.cacheTTL > 0 {
 		f.mu.Lock()
+		if len(f.jwksCache) >= 1024 || now.Sub(f.lastJWKSPrune) >= f.cacheTTL {
+			for k, e := range f.jwksCache {
+				if !now.Before(e.expiresAt) {
+					delete(f.jwksCache, k)
+				}
+			}
+			f.lastJWKSPrune = now
+		}
 		f.jwksCache[jwksURI] = cachedJWKS{
 			keys:      keys,
 			fetchedAt: now,
@@ -575,12 +603,23 @@ type ReplayStore interface {
 	CheckAndRemember(ctx context.Context, namespace, jti string, ttl time.Duration) (replayed bool, err error)
 }
 
-// MemoryReplayStore is a concurrency-safe in-memory ReplayStore with lazy pruning.
+// NoopReplayStore is a ReplayStore that disables replay tracking. Pass it to a
+// verifier's Replay field to explicitly opt out of default in-memory replay protection.
+var NoopReplayStore ReplayStore = noopReplayStore{}
+
+type noopReplayStore struct{}
+
+func (noopReplayStore) CheckAndRemember(context.Context, string, string, time.Duration) (bool, error) {
+	return false, nil
+}
+
+// MemoryReplayStore is a concurrency-safe in-memory ReplayStore with periodic and threshold-based expiry pruning.
 type MemoryReplayStore struct {
 	Now func() time.Time
 
-	mu      sync.Mutex
-	entries map[string]time.Time
+	mu        sync.Mutex
+	entries   map[string]time.Time
+	lastPrune time.Time
 }
 
 // NewMemoryReplayStore creates an in-memory ReplayStore.
@@ -591,22 +630,43 @@ func NewMemoryReplayStore() *MemoryReplayStore {
 	}
 }
 
-// CheckAndRemember implements ReplayStore in memory with lazy expiry pruning.
-func (m *MemoryReplayStore) CheckAndRemember(_ context.Context, namespace, jti string, ttl time.Duration) (bool, error) {
-	nowFn := m.Now
-	if nowFn == nil {
-		nowFn = time.Now
+func (m *MemoryReplayStore) nowTime() time.Time {
+	if m.Now != nil {
+		return m.Now()
 	}
-	now := nowFn()
+	return time.Now()
+}
+
+func (m *MemoryReplayStore) pruneLocked(now time.Time) int {
+	removed := 0
+	for k, exp := range m.entries {
+		if !now.Before(exp) {
+			delete(m.entries, k)
+			removed++
+		}
+	}
+	m.lastPrune = now
+	return removed
+}
+
+// Prune removes all expired JTI entries and returns the number of entries removed.
+func (m *MemoryReplayStore) Prune() int {
+	now := m.nowTime()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pruneLocked(now)
+}
+
+// CheckAndRemember implements ReplayStore in memory with periodic and threshold-based expiry pruning.
+func (m *MemoryReplayStore) CheckAndRemember(_ context.Context, namespace, jti string, ttl time.Duration) (bool, error) {
+	now := m.nowTime()
 	key := namespace + "\x00" + jti
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.entries) > 4096 {
-		for k, exp := range m.entries {
-			if !now.Before(exp) {
-				delete(m.entries, k)
-			}
-		}
+	if len(m.entries) > 4096 || (!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
+		m.pruneLocked(now)
+	} else if m.lastPrune.IsZero() {
+		m.lastPrune = now
 	}
 	if exp, exists := m.entries[key]; exists && now.Before(exp) {
 		return true, nil
@@ -632,12 +692,14 @@ type VerifiedAssertion struct {
 }
 
 // AssertionVerifier verifies Poppy 1.0 RFC 7523 private_key_jwt client assertions (§4.1, §10.4).
+// Use by pointer only (holds internal synchronization state).
 type AssertionVerifier struct {
 	// Issuer is the Company's OAuth issuer identifier. Client assertion `aud` MUST equal this exactly.
 	Issuer string
-	// Fetcher resolves the Personal Agent's CIMD and jwks_uri. Defaults to NewHTTPFetcher().
+	// Fetcher resolves the Personal Agent's CIMD and jwks_uri. Defaults to DefaultFetcher().
 	Fetcher Fetcher
 	// Replay rejects reused jti per client_id until exp (recommended by RFC 7523 §3 & Poppy Guides).
+	// Defaults to an in-memory MemoryReplayStore; set to NoopReplayStore to disable.
 	Replay ReplayStore
 	// MaxLifetime caps exp - iat. Defaults to 5 minutes; MUST NOT be set below 5 minutes per §4.1.
 	MaxLifetime time.Duration
@@ -647,6 +709,21 @@ type AssertionVerifier struct {
 	AllowClient func(ctx context.Context, clientID string) error
 	// Now overrides time.Now for deterministic testing.
 	Now func() time.Time
+
+	replayOnce sync.Once
+}
+
+func (v *AssertionVerifier) replayStore() ReplayStore {
+	v.replayOnce.Do(func() {
+		if v.Replay == nil {
+			store := NewMemoryReplayStore()
+			if v.Now != nil {
+				store.Now = v.Now
+			}
+			v.Replay = store
+		}
+	})
+	return v.Replay
 }
 
 type assertionPayload struct {
@@ -659,8 +736,8 @@ type assertionPayload struct {
 }
 
 // Verify validates a Personal Agent's private_key_jwt client assertion.
-// On failure it returns an error wrapping *poppy.Error with code invalid_client.
-func (v *AssertionVerifier) Verify(ctx context.Context, rawAssertion string) (*VerifiedAssertion, *poppy.Error) {
+// On failure it returns a *poppy.Error (extractable via errors.AsType[*poppy.Error]) with code invalid_client.
+func (v *AssertionVerifier) Verify(ctx context.Context, rawAssertion string) (*VerifiedAssertion, error) {
 	if v == nil || strings.TrimSpace(v.Issuer) == "" {
 		return nil, invalidClient("assertion verifier missing issuer", nil)
 	}
@@ -738,7 +815,7 @@ func (v *AssertionVerifier) Verify(ctx context.Context, rawAssertion string) (*V
 
 	fetcher := v.Fetcher
 	if fetcher == nil {
-		fetcher = NewHTTPFetcher()
+		fetcher = DefaultFetcher()
 	}
 	pub, meta, err := fetcher.FetchKey(ctx, claims.Iss, tok.Header.Kid)
 	if err != nil {
@@ -748,9 +825,9 @@ func (v *AssertionVerifier) Verify(ctx context.Context, rawAssertion string) (*V
 		return nil, invalidClient("client assertion signature invalid", err)
 	}
 
-	if v.Replay != nil {
+	if replay := v.replayStore(); replay != nil {
 		ttl := max(exp.Add(skew).Sub(now), skew)
-		replayed, err := v.Replay.CheckAndRemember(ctx, "assertion:"+claims.Iss, claims.JTI, ttl)
+		replayed, err := replay.CheckAndRemember(ctx, "assertion:"+claims.Iss, claims.JTI, ttl)
 		if err != nil {
 			return nil, invalidClient("replay check failed", err)
 		}
@@ -774,7 +851,7 @@ func (v *AssertionVerifier) Verify(ctx context.Context, rawAssertion string) (*V
 
 // VerifyFormRequest validates RFC 7523 private_key_jwt parameters from an OAuth token/revocation form request.
 // Checks client_assertion_type, optional client_id match, and client_assertion signature/claims.
-func (v *AssertionVerifier) VerifyFormRequest(ctx context.Context, values url.Values) (*VerifiedAssertion, *poppy.Error) {
+func (v *AssertionVerifier) VerifyFormRequest(ctx context.Context, values url.Values) (*VerifiedAssertion, error) {
 	if values.Get("client_assertion_type") != poppy.ClientAssertionTypeJWTBearer {
 		return nil, invalidClient("client_assertion_type must be urn:ietf:params:oauth:client-assertion-type:jwt-bearer", nil)
 	}
@@ -782,9 +859,9 @@ func (v *AssertionVerifier) VerifyFormRequest(ctx context.Context, values url.Va
 	if rawAssertion == "" {
 		return nil, invalidClient("missing client_assertion", nil)
 	}
-	verified, perr := v.Verify(ctx, rawAssertion)
-	if perr != nil {
-		return nil, perr
+	verified, err := v.Verify(ctx, rawAssertion)
+	if err != nil {
+		return nil, err
 	}
 	if cid := values.Get("client_id"); cid != "" && cid != verified.ClientID {
 		return nil, invalidClient("client_id does not match client_assertion iss", nil)

@@ -6,6 +6,7 @@
 package conversations
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -15,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,10 +56,14 @@ const (
 
 // Default limits for conversation requests and reads.
 const (
-	DefaultMaxBodyBytes = 64 * 1024
-	DefaultPageLimit    = 100
-	MaxPageLimit        = 500
-	DefaultMaxWait      = 30 * time.Second
+	DefaultMaxBodyBytes         = 64 * 1024
+	DefaultPageLimit            = 100
+	MaxPageLimit                = 500
+	DefaultMaxWait              = 30 * time.Second
+	DefaultSSEHeartbeatInterval = 15 * time.Second
+	// DefaultRetention is the default retention window for MemoryStore conversations
+	// and their idempotency records (30 days, matching Poppy Guides).
+	DefaultRetention = 30 * 24 * time.Hour
 )
 
 var idRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,256}$`)
@@ -281,16 +287,24 @@ type memConversation struct {
 	state      State
 	events     []Event
 	eventIndex map[string]int
+	updatedAt  time.Time
 }
 
-// MemoryStore is a concurrency-safe in-memory Store with real-time notifications for wait & SSE.
+// MemoryStore is a concurrency-safe in-memory Store with real-time notifications for wait & SSE
+// and TTL-based retention pruning.
 type MemoryStore struct {
+	// Retention controls how long inactive conversations (with no active subscribers)
+	// and their request-ID records are kept before pruning. Zero defaults to
+	// DefaultRetention (30 days); a negative value disables pruning.
+	Retention time.Duration
+
 	Now func() time.Time
 
-	mu       sync.Mutex
-	convs    map[string]*memConversation
-	requests map[string]memRequest // key: clientID + \x00 + userID + \x00 + reqID
-	subs     map[string]map[chan struct{}]struct{}
+	mu        sync.Mutex
+	convs     map[string]*memConversation
+	requests  map[string]memRequest // key: clientID + \x00 + userID + \x00 + reqID
+	subs      map[string]map[chan struct{}]struct{}
+	lastPrune time.Time
 }
 
 // memRequest is an accepted request ID: its stored response and the conversation
@@ -303,19 +317,74 @@ type memRequest struct {
 // NewMemoryStore creates an in-memory Conversations Store.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		Now:      time.Now,
-		convs:    make(map[string]*memConversation),
-		requests: make(map[string]memRequest),
-		subs:     make(map[string]map[chan struct{}]struct{}),
+		Retention: DefaultRetention,
+		Now:       time.Now,
+		convs:     make(map[string]*memConversation),
+		requests:  make(map[string]memRequest),
+		subs:      make(map[string]map[chan struct{}]struct{}),
 	}
 }
 
-func (m *MemoryStore) nowRFC3339() string {
-	nowFn := m.Now
-	if nowFn == nil {
-		nowFn = time.Now
+func (m *MemoryStore) nowTime() time.Time {
+	if m.Now != nil {
+		return m.Now()
 	}
-	return nowFn().UTC().Format(time.RFC3339Nano)
+	return time.Now()
+}
+
+func (m *MemoryStore) retention() time.Duration {
+	if m.Retention == 0 {
+		return DefaultRetention
+	}
+	return m.Retention
+}
+
+func (m *MemoryStore) pruneLocked(now time.Time) int {
+	ret := m.retention()
+	if ret <= 0 {
+		m.lastPrune = now
+		return 0
+	}
+	removed := 0
+	for id, c := range m.convs {
+		if len(m.subs[id]) > 0 {
+			continue
+		}
+		if now.Sub(c.updatedAt) >= ret {
+			if c.parentID != "" {
+				if parent, ok := m.convs[c.parentID]; ok && parent.openDirect == id {
+					parent.openDirect = ""
+				}
+			}
+			delete(m.convs, id)
+			removed++
+		}
+	}
+	for rk, rec := range m.requests {
+		if _, exists := m.convs[rec.convID]; !exists {
+			delete(m.requests, rk)
+			removed++
+		}
+	}
+	m.lastPrune = now
+	return removed
+}
+
+func (m *MemoryStore) maybePruneLocked(now time.Time) {
+	if len(m.convs) > 4096 || len(m.requests) > 16384 || (!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
+		m.pruneLocked(now)
+	} else if m.lastPrune.IsZero() {
+		m.lastPrune = now
+	}
+}
+
+// Prune removes conversations inactive for at least Retention (with no active subscribers)
+// together with their associated request-ID records, returning the total entries removed.
+func (m *MemoryStore) Prune() int {
+	now := m.nowTime()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pruneLocked(now)
 }
 
 func reqMapKey(clientID, userID, reqID string) string {
@@ -332,14 +401,16 @@ func (m *MemoryStore) notifyLocked(convID string) {
 }
 
 func (m *MemoryStore) appendEventLocked(c *memConversation, ev Event) Event {
+	now := m.nowTime()
 	if ev.ID == "" {
 		ev.ID = "evt_" + mustRandomID(12)
 	}
 	if ev.CreatedAt == "" {
-		ev.CreatedAt = m.nowRFC3339()
+		ev.CreatedAt = now.UTC().Format(time.RFC3339Nano)
 	}
 	c.eventIndex[ev.ID] = len(c.events)
 	c.events = append(c.events, ev)
+	c.updatedAt = now
 	m.notifyLocked(c.id)
 	return ev
 }
@@ -368,6 +439,7 @@ func ownerErr(c *memConversation, owner Owner) error {
 func (m *MemoryStore) bindAccountLocked(c *memConversation, owner Owner) {
 	if c != nil && c.owner.AccountID == "" && owner.AccountID != "" {
 		c.owner.AccountID = owner.AccountID
+		c.updatedAt = m.nowTime()
 		m.notifyLocked(c.id)
 	}
 }
@@ -395,7 +467,10 @@ func (m *MemoryStore) acceptLocked(owner Owner, reqID, convID string, status int
 		StatusCode:    status,
 		Body:          body,
 	}
-	m.requests[reqMapKey(owner.ClientID, owner.UserID, reqID)] = memRequest{resp: cached, convID: convID}
+	m.requests[reqMapKey(owner.ClientID, owner.UserID, reqID)] = memRequest{
+		resp:   cached,
+		convID: convID,
+	}
 	return cached
 }
 
@@ -412,8 +487,10 @@ func (m *MemoryStore) LookupRequestID(_ context.Context, clientID, userID, reqID
 
 // Start implements Store.Start in memory.
 func (m *MemoryStore) Start(_ context.Context, owner Owner, req StartRequest, actionKey, canonicalBody string) (string, CachedResponse, bool, error) {
+	now := m.nowTime()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.maybePruneLocked(now)
 
 	var parent *memConversation
 	if req.ParentConversationID != "" {
@@ -463,6 +540,7 @@ func (m *MemoryStore) Start(_ context.Context, owner Owner, req StartRequest, ac
 			Closed:    false,
 		},
 		eventIndex: make(map[string]int),
+		updatedAt:  now,
 	}
 	m.convs[convID] = c
 
@@ -557,6 +635,7 @@ func (m *MemoryStore) SetWorking(_ context.Context, convID string, working bool)
 	} else {
 		c.state.Working = working
 	}
+	c.updatedAt = m.nowTime()
 	m.notifyLocked(convID)
 	return nil
 }
@@ -766,6 +845,11 @@ type Handler struct {
 	// If nil, conversations accept and record messages immediately with working=false.
 	OnMessage Responder
 
+	// OnResponderPanic is optionally called when OnMessage panics inside its background
+	// goroutine. Panics are always recovered so the server does not crash and the
+	// conversation's working state is still decremented cleanly.
+	OnResponderPanic func(convID string, recovered any)
+
 	// ResolveAccount optionally validates signed-in access tokens.
 	ResolveAccount AccountResolver
 
@@ -781,6 +865,10 @@ type Handler struct {
 	// MaxWait caps the ?wait=N query parameter duration (defaults to 30s).
 	MaxWait time.Duration
 
+	// SSEHeartbeatInterval sets how often open SSE streams send keep-alive comments and
+	// re-validate the Session / access token. Defaults to DefaultSSEHeartbeatInterval (15s).
+	SSEHeartbeatInterval time.Duration
+
 	// MaxBodyBytes bounds JSON request bodies (defaults to 64 KiB).
 	MaxBodyBytes int64
 
@@ -791,6 +879,14 @@ type Handler struct {
 	BasePath string
 
 	storeOnce sync.Once
+	workingMu sync.Mutex
+	working   map[string]*workingEntry
+}
+
+type workingEntry struct {
+	mu    sync.Mutex
+	count int
+	refs  int
 }
 
 // Register mounts the conversation routes on mux at basePath (e.g. "/poppy/conversations").
@@ -829,12 +925,23 @@ func (h *Handler) maxBodyBytes() int64 {
 	return DefaultMaxBodyBytes
 }
 
+func (h *Handler) sseHeartbeatInterval() time.Duration {
+	if h.SSEHeartbeatInterval > 0 {
+		return h.SSEHeartbeatInterval
+	}
+	return DefaultSSEHeartbeatInterval
+}
+
 // ServeHTTP dispatches Poppy 1.0 §8.2 conversation endpoints.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Step 1: Verify Session header BEFORE checking body or route details (§5.3 / session.invalid-everywhere).
-	sess, perr := h.Verifier.VerifyRequest(r)
-	if perr != nil {
-		perr.WriteJSON(w)
+	sess, err := h.Verifier.VerifyRequest(r)
+	if err != nil {
+		if pe, ok := errors.AsType[*poppy.Error](err); ok {
+			pe.WriteJSON(w)
+		} else {
+			poppy.InvalidSession("session verification failed", err).WriteJSON(w)
+		}
 		return
 	}
 
@@ -899,19 +1006,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	action := strings.Join(parts[1:], "/")
 
-	switch {
-	case action == "events" && r.Method == http.MethodGet:
-		h.handleReadEvents(w, r, owner, convID)
-	case action == "messages" && r.Method == http.MethodPost:
+	switch action {
+	case "events":
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleReadEvents(w, r, sess, owner, convID)
+	case "messages":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		h.handlePostMessage(w, r, sess, owner, convID)
-	case action == "handoff" && r.Method == http.MethodPost:
-		h.handleAction(w, r, owner, convID, "handoff")
-	case action == "handoff/cancel" && r.Method == http.MethodPost:
-		h.handleAction(w, r, owner, convID, "handoff/cancel")
-	case action == "close" && r.Method == http.MethodPost:
-		h.handleAction(w, r, owner, convID, "close")
+	case "handoff", "handoff/cancel", "close":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleAction(w, r, owner, convID, action)
 	default:
-		http.Error(w, "not found or method not allowed", http.StatusMethodNotAllowed)
+		http.NotFound(w, r)
 	}
 }
 
@@ -920,9 +1038,14 @@ func (h *Handler) readBodyAndCanonical(r *http.Request) ([]byte, string, *poppy.
 	if err != nil || int64(len(body)) > h.maxBodyBytes() {
 		return nil, "", poppy.InvalidRequest("request body too large or unreadable")
 	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
 	var generic any
-	if err := json.Unmarshal(body, &generic); err != nil {
+	if err := dec.Decode(&generic); err != nil {
 		return nil, "", poppy.InvalidRequest("request body must be valid JSON")
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, "", poppy.InvalidRequest("request body must be a single JSON object")
 	}
 	if _, isObj := generic.(map[string]any); !isObj {
 		return nil, "", poppy.InvalidRequest("request body must be a JSON object")
@@ -1053,11 +1176,50 @@ func (h *Handler) handleAction(w http.ResponseWriter, r *http.Request, owner Own
 
 func (h *Handler) dispatchResponder(sess *session.Result, convID string, userMsg Message) {
 	st := h.store()
-	_ = st.SetWorking(context.Background(), convID, true)
+
+	h.workingMu.Lock()
+	if h.working == nil {
+		h.working = make(map[string]*workingEntry)
+	}
+	entry := h.working[convID]
+	if entry == nil {
+		entry = &workingEntry{}
+		h.working[convID] = entry
+	}
+	entry.refs++
+	h.workingMu.Unlock()
+
+	entry.mu.Lock()
+	entry.count++
+	if entry.count == 1 {
+		_ = st.SetWorking(context.Background(), convID, true)
+	}
+	entry.mu.Unlock()
+
 	sessCopy := *sess
+	sessCopy.Extensions = slices.Clone(sess.Extensions)
 	go func() {
 		ctx := context.Background()
-		defer func() { _ = st.SetWorking(ctx, convID, false) }()
+		defer func() {
+			r := recover()
+			entry.mu.Lock()
+			entry.count--
+			if entry.count == 0 {
+				_ = st.SetWorking(ctx, convID, false)
+			}
+			entry.mu.Unlock()
+
+			h.workingMu.Lock()
+			entry.refs--
+			if entry.refs == 0 {
+				delete(h.working, convID)
+			}
+			h.workingMu.Unlock()
+
+			if r != nil && h.OnResponderPanic != nil {
+				h.OnResponderPanic(convID, r)
+			}
+		}()
 		reply := func(rctx context.Context, msg Message) error {
 			_, err := st.AppendCompanyMessage(rctx, convID, msg)
 			return err
@@ -1066,7 +1228,7 @@ func (h *Handler) dispatchResponder(sess *session.Result, convID string, userMsg
 	}()
 }
 
-func (h *Handler) handleReadEvents(w http.ResponseWriter, r *http.Request, owner Owner, convID string) {
+func (h *Handler) handleReadEvents(w http.ResponseWriter, r *http.Request, sess *session.Result, owner Owner, convID string) {
 	q := r.URL.Query()
 	cursor := q.Get("cursor")
 
@@ -1107,7 +1269,7 @@ func (h *Handler) handleReadEvents(w http.ResponseWriter, r *http.Request, owner
 		if lastID := strings.TrimSpace(r.Header.Get("Last-Event-ID")); lastID != "" {
 			cursor = lastID
 		}
-		h.serveSSE(w, r, owner, convID, cursor)
+		h.serveSSE(w, r, sess, owner, convID, cursor)
 		return
 	}
 
@@ -1163,7 +1325,48 @@ func (h *Handler) handleReadEvents(w http.ResponseWriter, r *http.Request, owner
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, owner Owner, convID, cursor string) {
+func (h *Handler) sessionStillValid(ctx context.Context, sess *session.Result, owner Owner) bool {
+	if sess == nil {
+		return false
+	}
+	if h.Verifier != nil {
+		now := time.Now()
+		if h.Verifier.Now != nil {
+			now = h.Verifier.Now()
+		}
+		skew := h.Verifier.ClockSkew
+		if skew <= 0 {
+			skew = session.DefaultClockSkew
+		}
+		if !sess.DelegationExp.IsZero() && now.After(sess.DelegationExp.Add(skew)) {
+			return false
+		}
+		if h.Verifier.AllowClient != nil {
+			if err := h.Verifier.AllowClient(ctx, sess.ClientID); err != nil {
+				return false
+			}
+		}
+		if h.Verifier.Store != nil {
+			rec, _, err := h.Verifier.Store.LookupOrCreate(ctx, session.Key{
+				ClientID: sess.ClientID,
+				SID:      sess.SessionID,
+				UserID:   sess.UserID,
+			}, sess.AgentID)
+			if err != nil || rec.Ended {
+				return false
+			}
+		}
+	}
+	if sess.AccessToken != "" && h.ResolveAccount != nil {
+		acctID, err := h.ResolveAccount(ctx, sess)
+		if err != nil || acctID != owner.AccountID {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, sess *session.Result, owner Owner, convID, cursor string) {
 	st := h.store()
 	// Subscribe before the first read, so an event appended between the two still
 	// signals sub instead of waiting for the next one.
@@ -1196,7 +1399,8 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, owner Owner, 
 	// drain streams page and then keeps reading while has_more is true, so the client
 	// gets every event after cursor instead of one page per notification (§8.5, §8.6).
 	// It reports whether the stream should end: the conversation is closed after the
-	// last page, the request is gone, a write failed, or a read failed.
+	// last page, the request is gone, the session is no longer valid, a write failed,
+	// or a read failed.
 	drain := func(page *EventsResponse) bool {
 		for {
 			if r.Context().Err() != nil {
@@ -1224,6 +1428,9 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, owner Owner, 
 			if !page.HasMore || cursor == prev {
 				return page.Closed
 			}
+			if !h.sessionStillValid(r.Context(), sess, owner) {
+				return true
+			}
 			next, err := st.ReadEvents(r.Context(), owner, convID, cursor, MaxPageLimit)
 			if err != nil {
 				return true
@@ -1236,7 +1443,7 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, owner Owner, 
 		return
 	}
 
-	heartbeat := time.NewTicker(15 * time.Second)
+	heartbeat := time.NewTicker(h.sseHeartbeatInterval())
 	defer heartbeat.Stop()
 
 	for {
@@ -1244,11 +1451,17 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, owner Owner, 
 		case <-r.Context().Done():
 			return
 		case <-heartbeat.C:
+			if !h.sessionStillValid(r.Context(), sess, owner) {
+				return
+			}
 			if _, err := io.WriteString(w, ": keep-alive\n\n"); err != nil {
 				return
 			}
 			flusher.Flush()
 		case <-sub:
+			if !h.sessionStillValid(r.Context(), sess, owner) {
+				return
+			}
 			next, err := st.ReadEvents(r.Context(), owner, convID, cursor, MaxPageLimit)
 			if err != nil {
 				return

@@ -1,10 +1,12 @@
 package identity_test
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -196,8 +198,10 @@ func TestAssertionVerifierES256AndPS384AndNegativeCases(t *testing.T) {
 			}
 
 			// Replay of identical jti must be rejected.
-			if _, perr := v.Verify(t.Context(), assertion); perr == nil || perr.Code != poppy.CodeInvalidClient {
-				t.Fatalf("expected invalid_client on replay, got %v", perr)
+			if _, err := v.Verify(t.Context(), assertion); err == nil {
+				t.Fatal("expected invalid_client on replay, got nil")
+			} else if pe, ok := errors.AsType[*poppy.Error](err); !ok || pe.Code != poppy.CodeInvalidClient {
+				t.Fatalf("expected invalid_client on replay, got %v", err)
 			}
 
 			// Redirecting client_id must be rejected by fetcher (§4.1).
@@ -258,7 +262,89 @@ func TestAssertionVerifierES256AndPS384AndNegativeCases(t *testing.T) {
 		map[string]any{"iss": ag.ClientMetadata().ClientID, "sub": ag.ClientMetadata().ClientID, "aud": "https://auth.company.example", "iat": now.Unix(), "exp": now.Add(2 * time.Minute).Unix(), "jti": "jti-1234567890123456789014"},
 		ecKey,
 	)
-	if _, perr := v.Verify(t.Context(), wrongTyp); perr == nil {
+	if _, err := v.Verify(t.Context(), wrongTyp); err == nil {
 		t.Fatal("expected poppy-session+jwt typ to be rejected as client assertion")
+	}
+}
+
+func TestDefaultFetcherIsShared(t *testing.T) {
+	f1 := identity.DefaultFetcher()
+	f2 := identity.DefaultFetcher()
+	if f1 == nil || f1 != f2 {
+		t.Fatalf("DefaultFetcher() did not return a shared non-nil singleton: %p vs %p", f1, f2)
+	}
+}
+
+func TestAssertionVerifierUntypedNilErrorAndDefaultReplay(t *testing.T) {
+	now := time.Unix(1790900000, 0)
+	ag, err := agent.New(agent.Config{
+		ClientID:     "https://agent.example/agent.json",
+		ClientName:   "Replay Agent",
+		JWKSURI:      "https://agent.example/jwks.json",
+		RedirectURIs: []string{"https://agent.example/cb"},
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := ag.ClientMetadata()
+	pub, err := ag.JWKS().Keys[0].PublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetcher := identity.NewStaticFetcher()
+	fetcher.Register(&meta, map[string]crypto.PublicKey{ag.RootKid(): pub})
+
+	assertion, err := ag.SignClientAssertion("https://auth.company.example", 2*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Replay is nil -> replay protection must be ON by default, and Verify returns untyped nil error on success.
+	v := &identity.AssertionVerifier{
+		Issuer:  "https://auth.company.example",
+		Fetcher: fetcher,
+		Now:     func() time.Time { return now },
+	}
+	var verifyErr error
+	if _, verifyErr = v.Verify(t.Context(), assertion); verifyErr != nil {
+		t.Fatalf("first Verify returned unexpected error: %v", verifyErr)
+	}
+	if _, err := v.Verify(t.Context(), assertion); err == nil {
+		t.Fatal("expected default-on replay protection to reject replayed assertion")
+	}
+
+	// NoopReplayStore explicitly opts out.
+	vNoop := &identity.AssertionVerifier{
+		Issuer:  "https://auth.company.example",
+		Fetcher: fetcher,
+		Replay:  identity.NoopReplayStore,
+		Now:     func() time.Time { return now },
+	}
+	for i := range 2 {
+		if _, err := vNoop.Verify(t.Context(), assertion); err != nil {
+			t.Fatalf("NoopReplayStore attempt %d failed: %v", i+1, err)
+		}
+	}
+}
+
+func TestMemoryReplayStoreTTLPruning(t *testing.T) {
+	cur := time.Unix(1790900000, 0)
+	st := identity.NewMemoryReplayStore()
+	st.Now = func() time.Time { return cur }
+
+	if replayed, err := st.CheckAndRemember(t.Context(), "ns", "jti-1", 30*time.Second); err != nil || replayed {
+		t.Fatalf("first CheckAndRemember = (%v, %v), want (false, nil)", replayed, err)
+	}
+	if removed := st.Prune(); removed != 0 {
+		t.Fatalf("Prune before expiry removed %d, want 0", removed)
+	}
+	cur = cur.Add(time.Minute)
+	if removed := st.Prune(); removed != 1 {
+		t.Fatalf("Prune after expiry removed %d, want 1", removed)
+	}
+	// After expiry, same JTI is accepted again.
+	if replayed, err := st.CheckAndRemember(t.Context(), "ns", "jti-1", 30*time.Second); err != nil || replayed {
+		t.Fatalf("post-expiry CheckAndRemember = (%v, %v), want (false, nil)", replayed, err)
 	}
 }

@@ -71,16 +71,16 @@ type memoryEntry struct {
 	cookieHash [32]byte
 	expiresAt  time.Time
 	authorized bool
-	consumed   bool
 	auth       Authorization
 }
 
-// MemoryStore is a concurrency-safe in-memory Store with lazy expiry pruning.
+// MemoryStore is a concurrency-safe in-memory Store with periodic and threshold-based expiry pruning.
 type MemoryStore struct {
 	Now func() time.Time
 
-	mu      sync.Mutex
-	entries map[string]*memoryEntry
+	mu        sync.Mutex
+	entries   map[string]*memoryEntry
+	lastPrune time.Time
 }
 
 // NewMemoryStore creates an in-memory browser-session Store.
@@ -98,17 +98,35 @@ func (m *MemoryStore) nowTime() time.Time {
 	return time.Now()
 }
 
+func (m *MemoryStore) pruneLocked(now time.Time) int {
+	removed := 0
+	for k, e := range m.entries {
+		if !now.Before(e.expiresAt) {
+			delete(m.entries, k)
+			removed++
+		}
+	}
+	m.lastPrune = now
+	return removed
+}
+
+// Prune removes expired unconsumed codes and returns the number of entries removed.
+func (m *MemoryStore) Prune() int {
+	now := m.nowTime()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pruneLocked(now)
+}
+
 // Issue implements Store.Issue in memory.
 func (m *MemoryStore) Issue(_ context.Context, code string, cookieTokenHash [32]byte, expiresAt time.Time) error {
 	now := m.nowTime()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.entries) > 4096 {
-		for k, e := range m.entries {
-			if !now.Before(e.expiresAt) || e.consumed {
-				delete(m.entries, k)
-			}
-		}
+	if len(m.entries) > 4096 || (!m.lastPrune.IsZero() && now.Sub(m.lastPrune) >= time.Minute) {
+		m.pruneLocked(now)
+	} else if m.lastPrune.IsZero() {
+		m.lastPrune = now
 	}
 	m.entries[code] = &memoryEntry{
 		cookieHash: cookieTokenHash,
@@ -123,7 +141,10 @@ func (m *MemoryStore) Authorize(_ context.Context, code string, auth Authorizati
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	entry, ok := m.entries[code]
-	if !ok || entry.consumed || entry.authorized || !now.Before(entry.expiresAt) {
+	if !ok || entry.authorized || !now.Before(entry.expiresAt) {
+		if ok && !now.Before(entry.expiresAt) {
+			delete(m.entries, code)
+		}
 		return ErrInvalidCode
 	}
 	entry.authorized = true
@@ -131,17 +152,17 @@ func (m *MemoryStore) Authorize(_ context.Context, code string, auth Authorizati
 	return nil
 }
 
-// Consume implements Store.Consume in memory, consuming the code unconditionally on first attempt.
+// Consume implements Store.Consume in memory, deleting the code unconditionally on first attempt.
 func (m *MemoryStore) Consume(_ context.Context, code string, cookieTokenHash [32]byte) (*Authorization, error) {
 	now := m.nowTime()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	entry, ok := m.entries[code]
-	if !ok || entry.consumed {
+	if !ok {
 		return nil, ErrInvalidCode
 	}
-	// Mark consumed on the very first submission attempt regardless of cookie validity (§6 step 3).
-	entry.consumed = true
+	// Delete on the very first submission attempt regardless of cookie validity (§6 step 3).
+	delete(m.entries, code)
 	if !entry.authorized || !now.Before(entry.expiresAt) {
 		return nil, ErrInvalidCode
 	}
@@ -305,9 +326,13 @@ func (h *Handler) ServeAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Verify Session header BEFORE checking body (spec §5.3 / session.invalid-everywhere).
-	sess, perr := h.Verifier.VerifyRequest(r)
-	if perr != nil {
-		perr.WriteJSON(w)
+	sess, err := h.Verifier.VerifyRequest(r)
+	if err != nil {
+		if pe, ok := errors.AsType[*poppy.Error](err); ok {
+			pe.WriteJSON(w)
+		} else {
+			poppy.InvalidSession("session verification failed", err).WriteJSON(w)
+		}
 		return
 	}
 

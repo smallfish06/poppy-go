@@ -80,3 +80,36 @@ func TestDPoPSignVerifyAndChecks(t *testing.T) {
 		t.Fatal("expected stale DPoP proof to fail")
 	}
 }
+
+func TestDPoPDefaultReplayAndNoopOptOut(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := dpop.NewSigner(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := "https://api.company.example/v1/items"
+	proof, err := signer.Sign(http.MethodGet, target, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Default verifier (Replay == nil) rejects replayed DPoP proofs.
+	v := &dpop.Verifier{}
+	if _, err := v.Verify(t.Context(), proof, http.MethodGet, target, dpop.VerifyOptions{}); err != nil {
+		t.Fatalf("first Verify failed: %v", err)
+	}
+	if _, err := v.Verify(t.Context(), proof, http.MethodGet, target, dpop.VerifyOptions{}); err == nil {
+		t.Fatal("expected default-on replay protection to reject replayed DPoP proof")
+	}
+
+	// NoopReplayStore explicitly opts out.
+	vNoop := &dpop.Verifier{Replay: identity.NoopReplayStore}
+	for i := range 2 {
+		if _, err := vNoop.Verify(t.Context(), proof, http.MethodGet, target, dpop.VerifyOptions{}); err != nil {
+			t.Fatalf("NoopReplayStore attempt %d failed: %v", i+1, err)
+		}
+	}
+}

@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"log"
 	"math/big"
@@ -45,7 +46,7 @@ import (
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8443", "HTTPS listen address")
 	domain := flag.String("domain", "", "Public host:port (defaults to -addr)")
-	allowPrivate := flag.Bool("allow-private-ips", true, "Allow loopback/private agent client_id URLs (local testing only)")
+	allowPrivate := flag.Bool("allow-private-ips", false, "Allow loopback/private agent client_id URLs and self-signed TLS (local testing only)")
 	certOut := flag.String("cert-out", "", "Optional path to write the generated self-signed TLS cert PEM")
 	testAgentDir := flag.String("test-agent-dir", "", "Optional directory containing validator agent.json and jwks.json to serve at /poppy-test/")
 	flag.Parse()
@@ -66,16 +67,19 @@ func main() {
 		}
 	}
 
-	httpClient := &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: *allowPrivate}, //nolint:gosec // local test harness only
-		},
+	var fetcher *identity.HTTPFetcher
+	if *allowPrivate {
+		// Local test harness only: disable public-IP restriction and accept self-signed TLS
+		// while still keeping NewSafeTransport's proxy-free configuration.
+		tr := identity.NewSafeTransport(true)
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // explicit -allow-private-ips local test mode only
+		fetcher = identity.NewHTTPFetcher(
+			identity.WithAllowPrivateIPs(true),
+			identity.WithHTTPClient(&http.Client{Timeout: 5 * time.Second, Transport: tr}),
+		)
+	} else {
+		fetcher = identity.NewHTTPFetcher()
 	}
-	fetcher := identity.NewHTTPFetcher(
-		identity.WithAllowPrivateIPs(*allowPrivate),
-		identity.WithHTTPClient(httpClient),
-	)
 	replay := identity.NewMemoryReplayStore()
 	sessStore := session.NewMemoryStore()
 
@@ -308,6 +312,13 @@ func main() {
 	convHandler := &conversations.Handler{
 		Verifier: sessVerifier,
 		Store:    conversations.NewMemoryStore(),
+		AccountChallenges: []poppy.Challenge{
+			{
+				Scheme:           "Bearer",
+				Scope:            "items:read",
+				ResourceMetadata: origin + poppy.WellKnownProtectedResourcePath,
+			},
+		},
 		OnMessage: func(ctx context.Context, _ *session.Result, _ string, userMsg conversations.Message, reply conversations.ReplyFunc) {
 			_ = reply(ctx, conversations.Message{
 				AsOfRequest: userMsg.ID,
@@ -326,6 +337,7 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
@@ -334,8 +346,12 @@ func main() {
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_request"})
 			return
 		}
-		if _, perr := assertVerifier.VerifyFormRequest(r.Context(), r.PostForm); perr != nil {
-			perr.WriteJSON(w)
+		if _, err := assertVerifier.VerifyFormRequest(r.Context(), r.PostForm); err != nil {
+			if pe, ok := errors.AsType[*poppy.Error](err); ok {
+				pe.WriteJSON(w)
+			} else {
+				http.Error(w, "invalid client", http.StatusUnauthorized)
+			}
 			return
 		}
 		w.WriteHeader(http.StatusBadRequest)

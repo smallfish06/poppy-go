@@ -734,3 +734,329 @@ func TestWaitDurationDoesNotOverflow(t *testing.T) {
 		t.Fatalf("elapsed = %v, want wait clamped to MaxWait (80ms), not skipped via int64 overflow", elapsed)
 	}
 }
+
+// Concurrent Responders on one conversation must keep working=true until ALL of
+// them finish, and a panicking Responder must be recovered without crashing while
+// still resetting working=false.
+func TestResponderWorkingCounterAndPanicRecovery(t *testing.T) {
+	ag, v := newRegressionAgent(t)
+	st := conversations.NewMemoryStore()
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondDone := make(chan struct{})
+	panicSeen := make(chan any, 1)
+
+	h := &conversations.Handler{
+		Verifier: v,
+		Store:    st,
+		OnResponderPanic: func(_ string, recovered any) {
+			panicSeen <- recovered
+		},
+		OnMessage: func(ctx context.Context, _ *session.Result, _ string, msg conversations.Message, reply conversations.ReplyFunc) {
+			switch *msg.Text {
+			case "slow":
+				close(firstStarted)
+				<-releaseFirst
+				_ = reply(ctx, conversations.Message{AsOfRequest: msg.ID, Text: new("slow-done")})
+			case "fast":
+				_ = reply(ctx, conversations.Message{AsOfRequest: msg.ID, Text: new("fast-done")})
+				close(secondDone)
+			case "boom":
+				panic("responder boom")
+			}
+		},
+	}
+	mux := http.NewServeMux()
+	h.Register(mux, "/poppy/conversations")
+	sess, _ := ag.NewSession(regressionAudience, "usr_working_cnt")
+
+	// Start with slow responder.
+	convID := conversationID(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations",
+		`{"id":"wc1","message":{"author":{"type":"agent"},"text":"slow"}}`, "")))
+	<-firstStarted
+
+	// Send fast message while slow is still running; fast finishes immediately.
+	if rec := serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations/"+convID+"/messages",
+		`{"id":"wc2","message":{"author":{"type":"agent"},"text":"fast"}}`, "")); rec.Code != http.StatusAccepted {
+		t.Fatalf("fast message = %d", rec.Code)
+	}
+	<-secondDone
+	time.Sleep(25 * time.Millisecond) // allow fast goroutine defer to finish
+
+	// working MUST still be true while slow responder is running.
+	var page conversations.EventsResponse
+	if err := json.Unmarshal(serve(mux, signed(t, sess, http.MethodGet, "/poppy/conversations/"+convID+"/events", "", "")).Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if !page.Working {
+		t.Fatal("working flipped to false while first concurrent responder was still running")
+	}
+
+	// Release slow responder -> working must settle to false.
+	close(releaseFirst)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_ = json.Unmarshal(serve(mux, signed(t, sess, http.MethodGet, "/poppy/conversations/"+convID+"/events", "", "")).Body.Bytes(), &page)
+		if !page.Working {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if page.Working {
+		t.Fatal("working did not settle to false after all responders finished")
+	}
+
+	// Trigger panicking responder -> recovered, hook called, working settles to false.
+	if rec := serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations/"+convID+"/messages",
+		`{"id":"wc3","message":{"author":{"type":"agent"},"text":"boom"}}`, "")); rec.Code != http.StatusAccepted {
+		t.Fatalf("boom message = %d", rec.Code)
+	}
+	select {
+	case got := <-panicSeen:
+		if got != "responder boom" {
+			t.Fatalf("OnResponderPanic got %v, want %q", got, "responder boom")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnResponderPanic was not called")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_ = json.Unmarshal(serve(mux, signed(t, sess, http.MethodGet, "/poppy/conversations/"+convID+"/events", "", "")).Body.Bytes(), &page)
+		if !page.Working {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if page.Working {
+		t.Fatal("working stuck true after panicking responder")
+	}
+}
+
+// Unknown conversation subpaths return 404; known subpaths with wrong HTTP method
+// return 405 with an Allow header.
+func TestConversationsRouting404Vs405(t *testing.T) {
+	ag, v := newRegressionAgent(t)
+	h := &conversations.Handler{Verifier: v, Store: conversations.NewMemoryStore()}
+	mux := http.NewServeMux()
+	h.Register(mux, "/poppy/conversations")
+	sess, _ := ag.NewSession(regressionAudience, "usr_routing")
+
+	convID := conversationID(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations",
+		`{"id":"rt1","message":{"author":{"type":"agent"},"text":"hi"}}`, "")))
+
+	// Unknown subpath -> 404 Not Found (not 405).
+	if rec := serve(mux, signed(t, sess, http.MethodGet, "/poppy/conversations/"+convID+"/unknown", "", "")); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown subpath status = %d, want 404", rec.Code)
+	}
+
+	// Known subpaths with wrong methods -> 405 + Allow.
+	wrongMethods := []struct {
+		method, subpath, wantAllow string
+	}{
+		{http.MethodPost, "/events", http.MethodGet},
+		{http.MethodGet, "/messages", http.MethodPost},
+		{http.MethodGet, "/handoff", http.MethodPost},
+		{http.MethodGet, "/handoff/cancel", http.MethodPost},
+		{http.MethodGet, "/close", http.MethodPost},
+	}
+	for _, tc := range wrongMethods {
+		rec := serve(mux, signed(t, sess, tc.method, "/poppy/conversations/"+convID+tc.subpath, "", ""))
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s status = %d, want 405", tc.method, tc.subpath, rec.Code)
+		}
+		if got := rec.Header().Get("Allow"); got != tc.wantAllow {
+			t.Errorf("%s %s Allow = %q, want %q", tc.method, tc.subpath, got, tc.wantAllow)
+		}
+	}
+}
+
+// JSON body canonicalization uses UseNumber so 64-bit integers beyond 2^53 do not
+// collide under float64 rounding, and rejects trailing tokens after the JSON object.
+func TestUseNumberCanonicalizationPreservesLargeIntegers(t *testing.T) {
+	ag, v := newRegressionAgent(t)
+	h := &conversations.Handler{Verifier: v, Store: conversations.NewMemoryStore()}
+	mux := http.NewServeMux()
+	h.Register(mux, "/poppy/conversations")
+	sess, _ := ag.NewSession(regressionAudience, "usr_bignum")
+
+	body1 := `{"id":"bn1","message":{"author":{"type":"agent"},"data":{"order_id":9007199254740993}}}`
+	body1Reordered := `{"message":{"data":{"order_id":9007199254740993},"author":{"type":"agent"}},"id":"bn1"}`
+	body2 := `{"id":"bn1","message":{"author":{"type":"agent"},"data":{"order_id":9007199254740992}}}`
+
+	convID := conversationID(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations", body1, "")))
+	// Semantically identical with reordered keys -> idempotent retry returns same conversation.
+	if rec := serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations", body1Reordered, "")); rec.Code != http.StatusCreated || conversationID(t, rec) != convID {
+		t.Fatalf("reordered retry = %d %s, want 201 %s", rec.Code, rec.Body, convID)
+	}
+	// Different 64-bit integer that rounds identically in float64 -> MUST be request_id_conflict.
+	if rec := serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations", body2, "")); rec.Code != http.StatusConflict || errorCode(rec) != poppy.CodeRequestIDConflict {
+		t.Fatalf("distinct 64-bit int retry = %d %s, want 409 request_id_conflict", rec.Code, rec.Body)
+	}
+	// Trailing JSON object -> 400 invalid_request.
+	if rec := serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations", body1+` {"extra":1}`, "")); rec.Code != http.StatusBadRequest || errorCode(rec) != poppy.CodeInvalidRequest {
+		t.Fatalf("trailing JSON = %d %s, want 400 invalid_request", rec.Code, rec.Body)
+	}
+}
+
+// Open SSE streams must stop promptly when the Poppy Session ends, the delegation
+// expires, or the signed-in access token is revoked.
+func TestSSEReChecksSessionOnOpenStream(t *testing.T) {
+	t.Run("session ended closes stream on next event without delivering it", func(t *testing.T) {
+		ag, v := newRegressionAgent(t)
+		st := conversations.NewMemoryStore()
+		h := &conversations.Handler{
+			Verifier:             v,
+			Store:                st,
+			SSEHeartbeatInterval: 20 * time.Millisecond,
+		}
+		mux := http.NewServeMux()
+		h.Register(mux, "/poppy/conversations")
+		sess, _ := ag.NewSession(regressionAudience, "usr_sse_end")
+
+		convID := conversationID(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations",
+			`{"id":"se1","message":{"author":{"type":"agent"},"text":"hi"}}`, "")))
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		req := signed(t, sess, http.MethodGet, "/poppy/conversations/"+convID+"/events", "", "").WithContext(ctx)
+		req.Header.Set("Accept", "text/event-stream")
+		rec := &flushSignal{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{})}
+		done := make(chan struct{})
+		go func() { defer close(done); mux.ServeHTTP(rec, req) }()
+
+		<-rec.flushed
+		if err := v.Store.End(t.Context(), "https://agent.example/agent.json", sess.SessionID()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.AppendCompanyMessage(t.Context(), convID, conversations.Message{Text: new("after-end")}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("SSE stream stayed open after session ended")
+		}
+		if strings.Contains(rec.Body.String(), "after-end") {
+			t.Fatal("SSE stream delivered an event after the session ended")
+		}
+	})
+
+	t.Run("delegation expiry closes idle stream on heartbeat", func(t *testing.T) {
+		ag, v := newRegressionAgent(t)
+		var clockMu sync.Mutex
+		cur := time.Now()
+		v.Now = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return cur
+		}
+		h := &conversations.Handler{
+			Verifier:             v,
+			Store:                conversations.NewMemoryStore(),
+			SSEHeartbeatInterval: 15 * time.Millisecond,
+		}
+		mux := http.NewServeMux()
+		h.Register(mux, "/poppy/conversations")
+		sess, _ := ag.NewSession(regressionAudience, "usr_sse_exp")
+
+		convID := conversationID(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations",
+			`{"id":"sx1","message":{"author":{"type":"agent"},"text":"hi"}}`, "")))
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		req := signed(t, sess, http.MethodGet, "/poppy/conversations/"+convID+"/events", "", "").WithContext(ctx)
+		req.Header.Set("Accept", "text/event-stream")
+		rec := &flushSignal{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{})}
+		done := make(chan struct{})
+		go func() { defer close(done); mux.ServeHTTP(rec, req) }()
+
+		<-rec.flushed
+		clockMu.Lock()
+		cur = cur.Add(25 * time.Hour) // past max 24h delegation + skew
+		clockMu.Unlock()
+
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("SSE stream stayed open after delegation expired")
+		}
+	})
+
+	t.Run("access token revocation closes stream before delivering event", func(t *testing.T) {
+		ag, v := newRegressionAgent(t)
+		st := conversations.NewMemoryStore()
+		var revoked atomic.Bool
+		h := &conversations.Handler{
+			Verifier:             v,
+			Store:                st,
+			SSEHeartbeatInterval: 20 * time.Millisecond,
+			ResolveAccount: func(_ context.Context, sess *session.Result) (string, error) {
+				if revoked.Load() {
+					return "", errors.New("token revoked")
+				}
+				return "acct_" + sess.AccessToken, nil
+			},
+		}
+		mux := http.NewServeMux()
+		h.Register(mux, "/poppy/conversations")
+		sess, _ := ag.NewSession(regressionAudience, "usr_sse_tok")
+
+		convID := conversationID(t, serve(mux, signed(t, sess, http.MethodPost, "/poppy/conversations",
+			`{"id":"st1","message":{"author":{"type":"agent"},"text":"hi"}}`, "tokA")))
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		req := signed(t, sess, http.MethodGet, "/poppy/conversations/"+convID+"/events", "", "tokA").WithContext(ctx)
+		req.Header.Set("Accept", "text/event-stream")
+		rec := &flushSignal{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{})}
+		done := make(chan struct{})
+		go func() { defer close(done); mux.ServeHTTP(rec, req) }()
+
+		<-rec.flushed
+		revoked.Store(true)
+		if _, err := st.AppendCompanyMessage(t.Context(), convID, conversations.Message{Text: new("after-revoke")}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("SSE stream stayed open after access token revocation")
+		}
+		if strings.Contains(rec.Body.String(), "after-revoke") {
+			t.Fatal("SSE stream delivered an event after access token revocation")
+		}
+	})
+}
+
+func TestConversationsMemoryStoreRetentionPruning(t *testing.T) {
+	cur := time.Unix(1790900000, 0)
+	st := conversations.NewMemoryStore()
+	st.Retention = 10 * time.Minute
+	st.Now = func() time.Time { return cur }
+
+	owner := conversations.Owner{ClientID: "https://agent.example/agent.json", UserID: "usr_prune"}
+	msg := &conversations.Message{Author: conversations.Author{Type: conversations.AuthorTypeAgent}, Text: new("hi")}
+
+	convIdle, _, _, err := st.Start(t.Context(), owner, conversations.StartRequest{ID: "p1", Message: msg}, "POST /", `{"id":"p1"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	convSub, _, _, err := st.Start(t.Context(), owner, conversations.StartRequest{ID: "p2", Message: msg}, "POST /", `{"id":"p2"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, unsub := st.Subscribe(convSub)
+	defer unsub()
+
+	cur = cur.Add(15 * time.Minute)
+	if removed := st.Prune(); removed != 2 { // 1 conversation + 1 request ID
+		t.Fatalf("Prune() = %d, want 2", removed)
+	}
+	if _, err := st.ReadEvents(t.Context(), owner, convIdle, "", 10); err == nil {
+		t.Fatal("expected pruned conversation to return conversation_not_found")
+	}
+	if _, err := st.ReadEvents(t.Context(), owner, convSub, "", 10); err != nil {
+		t.Fatalf("subscribed conversation must not be pruned: %v", err)
+	}
+}
