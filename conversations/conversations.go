@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/smallfish06/poppy-go"
 	"github.com/smallfish06/poppy-go/session"
@@ -1189,12 +1190,19 @@ func (h *Handler) readBodyAndCanonical(r *http.Request) ([]byte, string, *poppy.
 // retried request compares equal to the original (§8.3).
 //
 // Bodies that compare equal must also decode to the same request, so a body is
-// invalid_request when that is not certain: when an object repeats a member name
-// (encoding/json keeps the last value, or merges both into a struct field, while the
-// canonical form keeps one), or when the request object, its message or the message's
-// author has member names that differ only in case (encoding/json matches field names
-// case-insensitively and the last one wins, while the canonical form keeps both).
+// invalid_request when that is not certain: when it is not valid UTF-8 (encoding/json
+// decodes each invalid byte to U+FFFD, while data, context and extensions are kept as
+// sent), when an object repeats a member name (encoding/json keeps the last value, or
+// merges both into a struct field, while the canonical form keeps one), or when the
+// request object, its message or the message's author has member names that differ
+// only in case (encoding/json matches field names case-insensitively and the last one
+// wins, while the canonical form keeps both). One case is not caught: a \u escape of a
+// lone UTF-16 surrogate (e.g. \ud800) also decodes to U+FFFD, so bodies that differ
+// only in such escapes compare equal.
 func canonicalJSONObject(body []byte) (string, *poppy.Error) {
+	if !utf8.Valid(body) {
+		return "", poppy.InvalidRequest("request body must be valid UTF-8") // RFC 8259 §8.1
+	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	generic, perr := readCanonicalValue(dec)
