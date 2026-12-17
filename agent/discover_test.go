@@ -741,12 +741,15 @@ func TestDiscoverSendsHeaders(t *testing.T) {
 }
 
 // blockingSite serves a poppy.json that never answers: the handler reports that the
-// request arrived on started and then waits until the client gives up.
+// request arrived on started, waits until the client gives up and then drops the
+// connection. Returning instead would send an empty 200, which net/http may still
+// hand to a client whose request was just canceled.
 func blockingSite(started chan<- struct{}) map[string]http.Handler {
 	return map[string]http.Handler{
 		"example.com" + poppyPath: http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 			started <- struct{}{}
 			<-r.Context().Done()
+			panic(http.ErrAbortHandler)
 		}),
 	}
 }
