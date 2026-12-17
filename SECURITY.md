@@ -4,7 +4,7 @@
 
 | Version | Supported |
 | --- | --- |
-| Latest minor release (`v0.4.x`) | ✅ |
+| Latest minor release (`v0.5.x`) | ✅ |
 | Older releases | ❌ |
 
 ## Reporting a Vulnerability
@@ -20,4 +20,4 @@ Please include:
 ## Security Notes
 
 - In production, keep `identity.NewSafeTransport(false)` (the default) enabled and never pass `-allow-private-ips` on `examples/company-server`.
-- Multi-replica deployments should replace the default in-memory stores (`identity.ReplayStore`, `session.Store`, `webjoin.Store`, `conversations.Store`) with shared Redis/Postgres implementations.
+- Multi-replica deployments should replace the default in-memory stores (`identity.ReplayStore`, `session.Store`, `webjoin.Store`, `conversations.Store`, `operations.Store`) with shared Redis/Postgres implementations, and configure a shared secret on `operations.NewRevisionSigner`.

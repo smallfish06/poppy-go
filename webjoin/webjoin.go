@@ -16,6 +16,7 @@ import (
 	"html"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -41,13 +42,16 @@ const MaxAuthorizeBodyBytes = 4 * 1024
 var ErrInvalidCode = errors.New("invalid, expired, or mismatched browser-session code")
 
 // Authorization captures the Session (and optional signed-in account) that authorized a code.
+// Extensions records the Poppy-Extensions declared during step 2 (POST {endpoint}/authorize),
+// which govern extensions available to the joined browser (e.g. Operations v3 §2).
 type Authorization struct {
-	ClientID  string
-	UserID    string
-	SessionID string
-	AgentID   string
-	AccountID string
-	Scopes    []string
+	ClientID   string
+	UserID     string
+	SessionID  string
+	AgentID    string
+	AccountID  string
+	Scopes     []string
+	Extensions []poppy.ExtensionDeclaration
 }
 
 // Store persists one-time browser-session codes and their cookie bindings (§6).
@@ -152,6 +156,8 @@ func (m *MemoryStore) Authorize(_ context.Context, code string, auth Authorizati
 		return ErrInvalidCode
 	}
 	entry.authorized = true
+	auth.Scopes = slices.Clone(auth.Scopes)
+	auth.Extensions = slices.Clone(auth.Extensions)
 	entry.auth = auth
 	return nil
 }
@@ -174,6 +180,8 @@ func (m *MemoryStore) Consume(_ context.Context, code string, cookieTokenHash [3
 		return nil, ErrInvalidCode
 	}
 	authCopy := entry.auth
+	authCopy.Scopes = slices.Clone(authCopy.Scopes)
+	authCopy.Extensions = slices.Clone(authCopy.Extensions)
 	return &authCopy, nil
 }
 
@@ -371,12 +379,13 @@ func (h *Handler) ServeAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 
 	auth := Authorization{
-		ClientID:  sess.ClientID,
-		UserID:    sess.UserID,
-		SessionID: sess.SessionID,
-		AgentID:   sess.AgentID,
-		AccountID: accountID,
-		Scopes:    scopes,
+		ClientID:   sess.ClientID,
+		UserID:     sess.UserID,
+		SessionID:  sess.SessionID,
+		AgentID:    sess.AgentID,
+		AccountID:  accountID,
+		Scopes:     scopes,
+		Extensions: slices.Clone(sess.Extensions),
 	}
 	if err := h.store().Authorize(r.Context(), payload.Code, auth); err != nil {
 		poppy.InvalidRequest("code is unknown, expired, or already authorized").WriteJSON(w)

@@ -6,6 +6,7 @@
 //   - Tasks, Excluded Tasks, Skills Index, and Feedback (tasks)
 //   - Browser Session Join (webjoin)
 //   - Conversations with long-poll wait and SSE streaming (conversations)
+//   - Operations v3 extension approval flow (operations)
 //
 // It can be validated end-to-end with the official Personal Agent Protocol 1.0
 // Node conformance validator (personal-agent-protocol/kit/company/validate).
@@ -38,6 +39,7 @@ import (
 	"github.com/smallfish06/poppy-go/conversations"
 	"github.com/smallfish06/poppy-go/discovery"
 	"github.com/smallfish06/poppy-go/identity"
+	"github.com/smallfish06/poppy-go/operations"
 	"github.com/smallfish06/poppy-go/session"
 	"github.com/smallfish06/poppy-go/tasks"
 	"github.com/smallfish06/poppy-go/webjoin"
@@ -137,6 +139,14 @@ func main() {
 				Type:        discovery.APITypeMCP,
 				URL:         origin + "/mcp",
 				Description: "Example Streamable HTTP MCP endpoint",
+			},
+		},
+		Extensions: map[string][]discovery.ExtensionEntry{
+			operations.ExtensionName: {
+				{
+					Version:  operations.ExtensionVersion,
+					Endpoint: origin + "/poppy/operations",
+				},
 			},
 		},
 	}
@@ -307,6 +317,66 @@ func main() {
 		Store:    webjoin.NewMemoryStore(),
 	}
 	joinHandler.Register(mux, "/poppy/browser-session")
+
+	// Operations v3 extension: website approval endpoint + guarded REST action example
+	opsStore := operations.NewMemoryStore()
+	opsGuard := &operations.Guard{Store: opsStore}
+	mux.Handle("/poppy/operations", &operations.EndpointHandler{
+		Verifier: sessVerifier,
+		Store:    opsStore,
+	})
+	mux.Handle("/api/exchanges", sessVerifier.Middleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		res, _ := session.FromContext(r.Context())
+		var ap *operations.Approval
+		if raw := strings.TrimSpace(r.Header.Get(poppy.HeaderApproval)); raw != "" {
+			parsed, err := operations.ParseApprovalHeader(raw)
+			if err != nil {
+				poppy.InvalidRequest(err.Error()).WriteJSON(w)
+				return
+			}
+			ap = parsed
+		}
+		terms, _ := operations.MarshalTerms(map[string]any{
+			"order_id":         "ord_7Hk2",
+			"replacement_sku":  "stormline-insulated-m",
+			"price_difference": map[string]string{"amount": "70.00", "currency": "USD"},
+		})
+		dec, err := opsGuard.Execute(r.Context(), operations.GuardInput{
+			Session:  res,
+			Owner:    operations.Owner{ClientID: res.ClientID, UserID: res.UserID},
+			Channel:  operations.ChannelAPI,
+			Approval: ap,
+			Proposal: operations.Proposal{
+				IDPrefix: "exc_",
+				Summary:  "Exchange jacket on order ord_7Hk2 for Stormline Insulated (M) for $70.00 more.",
+				Terms:    terms,
+			},
+		}, func(_ context.Context, approved operations.Approval) (operations.StoredOutcome, error) {
+			body, _ := json.Marshal(map[string]any{"status": "exchanged", "operation_id": approved.OperationID})
+			return operations.StoredOutcome{StatusCode: http.StatusOK, ContentType: "application/json", Body: body}, nil
+		})
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		switch dec.Kind {
+		case operations.DecisionExtensionRequired:
+			operations.ExtensionRequiredError(`Poppy-Extensions must declare "operations";v="3"`).WriteJSON(w)
+		case operations.DecisionApprovalRequired:
+			operations.WriteApprovalRequired(w, *dec.Operation)
+		case operations.DecisionApprovalDeclined:
+			operations.WriteApprovalDeclined(w, *dec.Declined)
+		case operations.DecisionPerforming:
+			operations.WritePerforming(w, dec.RetryAfter)
+		case operations.DecisionPerformed:
+			dec.Outcome.WriteTo(w)
+		}
+	})))
 
 	// §8 Conversations
 	convHandler := &conversations.Handler{

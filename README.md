@@ -6,7 +6,7 @@
 [![Go Version](https://img.shields.io/github/go-mod/go-version/smallfish06/poppy-go)](go.mod)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Zero-dependency Go SDK for the **[Personal Agent Protocol (Poppy 1.0)](https://personalagentprotocol.org/)** covering the full Company (server) protocol surface — Discovery, Identity/OAuth, Sessions, DPoP, Tasks/Skills/Feedback, Browser Session Join, and Conversations (with long-polling and SSE) — plus a Personal Agent (client) SDK.
+Zero-dependency Go SDK for the **[Personal Agent Protocol (Poppy 1.0)](https://personalagentprotocol.org/)** covering the full Company (server) protocol surface — Discovery, Identity/OAuth, Sessions, DPoP, Tasks/Skills/Feedback, Browser Session Join, Conversations (with long-polling and SSE), and the **Operations v3** extension — plus a Personal Agent (client) SDK.
 
 Built exclusively on the Go standard library (`go 1.27+`) with no third-party JWT or HTTP framework dependencies. Works seamlessly with `net/http` as well as **Fiber v3**, **Gin**, **Echo**, or custom gateways via framework-neutral `poppy.RequestInput`.
 
@@ -22,6 +22,7 @@ Built exclusively on the Go standard library (`go 1.27+`) with no third-party JW
 | [`webjoin`](webjoin/webjoin.go) | §6 | Browser Session Join | Full 3-step Browser Session Join (`GET` HTML form + `__Host-poppy_join` Strict cookie & security headers, `POST /authorize` with Session verification, `POST` atomic one-time consume + constant-time cookie pairing), pluggable `Store` |
 | [`conversations`](conversations/conversations.go) | §8 | Company Agent Conversations | Start & Direct Conversations (§8.10), per-user request ID idempotency & `request_id_conflict` (§8.3), ordered event log with cursors & `wait` long-polling (§8.5), SSE streaming with `Last-Event-ID` (§8.6), handoff/cancel (§8.9), idempotent close (§8.12), pluggable `Store` & async `Responder` |
 | [`tasks`](tasks/tasks.go) | §9 | Task coverage & Feedback | Excluded tasks (§9.1), Alternatives & `poppy.json` API reference validation (§9.2), Feedback reports with 202 / 200 Alternative responses (§9.3), Agent Skills discovery index validation (§9.4) |
+| [`operations`](operations/operations.go) | Operations v3 | Explicit approval & at-most-once | `Operation` / `Approval` / `Declined` schemas, RFC 9651 `Poppy-Approval` & `Poppy-Operation` headers, stateless HMAC revision signer, `Guard` (checks 1–3, decline hook, at-most-once execution, `503 Retry-After`), MCP `_meta` & Conversations helpers, Website `EndpointHandler`, pluggable `Store` |
 | [`agent`](agent/agent.go) | §3–§5 | Personal Agent client | Full §3/§3.2 Company `DiscoveryClient` (`poppy.json` → RFC 9728 → RFC 8414 → `protected_resources`), CIMD/JWKS self-hosting handlers, delegated key generation & rotation, per-request `Poppy-Session` signing, and `private_key_jwt` assertion signing |
 
 ## Install
@@ -182,7 +183,7 @@ Tested with Go `-race` unit/adversarial suites and the official **[Personal Agen
 
 | Milestone | Result | Coverage |
 | --- | --- | --- |
-| **1. Foundation** | **59 passed, 0 failed, 0 warnings** | `discovery.*`, `metadata.*`, `session.*` (`ES256` & `PS384` delegations), `session.invalid-everywhere`, `assertion.*` (`PS384`, `aud` array/endpoint, `jti` replay), `token.invented`, `token.in-url` |
+| **1. Foundation** | **60 passed, 0 failed, 0 warnings** | `discovery.*` (including `discovery.extension-names`), `metadata.*`, `session.*` (`ES256` & `PS384` delegations), `session.invalid-everywhere`, `assertion.*` (`PS384`, `aud` array/endpoint, `jti` replay), `token.invented`, `token.in-url` |
 | **2. Interfaces** | **65 passed, 0 failed, 0 warnings, 0 skipped (100%)** | `openapi.*` (2), `mcp.*` (4), `tasks.*` (3), `feedback.*` (4), `web.*` (12), `conversations.*` (40, including SSE + `Last-Event-ID`, `wait`, cursors, idempotency, Direct Conversations, closing) |
 | **4. Extensions** | **1 passed, 0 failed, 0 warnings** | `extensions.not-returned` |
 
@@ -201,7 +202,7 @@ go test -race -cover ./...
 - **Strict JWS enforcement**: accepts only `ES256` (P-256) for `poppy-session+jwt`, and `ES256` / `PS384` (RSA 2048–4096 bits, PSS salt length 48) for delegations, client assertions, and DPoP proofs. Computes canonical RFC 7638 thumbprints from parsed keys and rejects `alg: none`, symmetric `HS*`, `RS256`, `jku`/`x5u`/`x5c`, private JWK fields, and array `aud`.
 - **Safe by default**: JTI replay protection is enabled by default on `identity.AssertionVerifier`, `session.Verifier`, and `dpop.Verifier` (pass `identity.NoopReplayStore` to opt out); default verifiers share `identity.DefaultFetcher()`; in-memory stores support TTL pruning; open SSE streams continuously re-validate Session state, delegation expiry, and access tokens.
 - **SSRF protection by default**: `identity.NewSafeTransport(false)` validates resolved IPs at dial time and refuses loopback, RFC 1918 private, CGNAT, link-local, multicast, unspecified, documentation, benchmarking, and reserved destinations, plus IPv6 transition ranges (6to4, Teredo, local-use NAT64, and NAT64/IPv4-mapped non-public targets). It ignores `HTTP_PROXY`/`HTTPS_PROXY`, so the check always applies to the real destination. `client_id` metadata fetches never follow redirects (§4.1).
-- **Distributed-ready interfaces**: swap `identity.ReplayStore`, `session.Store`, `webjoin.Store`, and `conversations.Store` with Redis/Postgres implementations for multi-replica production deployments.
+- **Distributed-ready interfaces**: swap `identity.ReplayStore`, `session.Store`, `webjoin.Store`, `conversations.Store`, and `operations.Store` (plus a shared `operations.NewRevisionSigner` secret) with Redis/Postgres implementations for multi-replica production deployments.
 
 ## Contributing & Security
 

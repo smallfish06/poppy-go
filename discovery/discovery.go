@@ -300,6 +300,9 @@ func (d *Document) Validate() error {
 				if err := validateHTTPSURL(entry.Endpoint); err != nil {
 					errs = append(errs, fmt.Errorf("extensions[%q][%d].endpoint: %w", name, i, err))
 				}
+				if name == "operations" && (d.Web == nil || d.Web.BrowserSessionEndpoint == "") {
+					errs = append(errs, fmt.Errorf("extensions[operations][%d].endpoint requires web.browser_session_endpoint", i))
+				}
 			}
 			if name == "mediated-sign-in" && entry.Version == "1" {
 				if len(entry.Fields) == 0 {

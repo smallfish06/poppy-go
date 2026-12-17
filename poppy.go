@@ -21,6 +21,8 @@ const (
 	HeaderSession       = "Poppy-Session"
 	HeaderVersion       = "Poppy-Version"
 	HeaderExtensions    = "Poppy-Extensions"
+	HeaderApproval      = "Poppy-Approval"
+	HeaderOperation     = "Poppy-Operation"
 	HeaderDPoP          = "DPoP"
 	HeaderAuthorization = "Authorization"
 )
@@ -61,6 +63,8 @@ const (
 	CodeConversationClosed     = "conversation_closed"
 	CodeRequestIDConflict      = "request_id_conflict"
 	CodeDirectConversationOpen = "direct_conversation_open"
+	CodeApprovalRequired       = "approval_required"
+	CodeApprovalDeclined       = "approval_declined"
 )
 
 // Error represents a structured Poppy JSON protocol error (error.schema.json).
@@ -102,7 +106,7 @@ func (e *Error) StatusCode() int {
 	switch e.Code {
 	case CodeInvalidSession, CodeSessionEnded, CodeVersionUnsupported, CodeInvalidRequest, CodeInvalidCursor:
 		return http.StatusBadRequest
-	case CodeExtensionRequired, CodeInsufficientScope:
+	case CodeExtensionRequired, CodeInsufficientScope, CodeApprovalRequired, CodeApprovalDeclined:
 		return http.StatusForbidden
 	case CodeConversationNotFound:
 		return http.StatusNotFound
@@ -467,6 +471,16 @@ func FormatExtensionsHeader(decls []ExtensionDeclaration) string {
 	return strings.Join(parts, ", ")
 }
 
+// HasExtension reports whether decls declares the exact extension name and version (§3.3–§3.4).
+func HasExtension(decls []ExtensionDeclaration, name, version string) bool {
+	for _, d := range decls {
+		if d.Name == name && d.Version == version {
+			return true
+		}
+	}
+	return false
+}
+
 func formatSFString(s string) string {
 	var b strings.Builder
 	b.Grow(len(s) + 2)
@@ -528,6 +542,7 @@ type RequestInput struct {
 	SessionHeader       string
 	VersionHeader       string
 	ExtensionsHeader    string
+	ApprovalHeader      string
 	AuthorizationHeader string
 	DPoPHeader          string
 	RawQuery            string
@@ -546,6 +561,7 @@ func RequestInputFromHTTP(r *http.Request, publicBaseURL string) RequestInput {
 		SessionHeader:       r.Header.Get(HeaderSession),
 		VersionHeader:       r.Header.Get(HeaderVersion),
 		ExtensionsHeader:    r.Header.Get(HeaderExtensions),
+		ApprovalHeader:      r.Header.Get(HeaderApproval),
 		AuthorizationHeader: r.Header.Get(HeaderAuthorization),
 		DPoPHeader:          r.Header.Get(HeaderDPoP),
 		RawQuery:            r.URL.RawQuery,

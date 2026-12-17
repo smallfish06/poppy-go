@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/smallfish06/poppy-go"
 	"github.com/smallfish06/poppy-go/agent"
 	"github.com/smallfish06/poppy-go/identity"
 	"github.com/smallfish06/poppy-go/session"
@@ -62,7 +63,11 @@ func TestBrowserSessionJoinFullFlowAndNegativeCases(t *testing.T) {
 		joined = auth
 		w.WriteHeader(http.StatusOK)
 	}
-	sess, _ := ag.NewSession("https://company.example", "usr_join_1")
+	sess, _ := ag.NewSession(
+		"https://company.example",
+		"usr_join_1",
+		agent.WithExtensions(poppy.ExtensionDeclaration{Name: "operations", Version: "3"}),
+	)
 
 	loadPage := func() (string, *http.Cookie, *httptest.ResponseRecorder) {
 		req := httptest.NewRequest(http.MethodGet, "https://company.example/poppy/browser-session", nil)
@@ -131,8 +136,9 @@ func TestBrowserSessionJoinFullFlowAndNegativeCases(t *testing.T) {
 	if rec := authorize(code1, true); rec.Code != http.StatusBadRequest {
 		t.Fatalf("reused authorize status = %d, want 400", rec.Code)
 	}
-	// Submitting with matching cookie -> 200 and OnJoined called.
-	if rec := submit(code1, cookie1); rec.Code != http.StatusOK || joined.UserID != "usr_join_1" {
+	// Submitting with matching cookie -> 200 and OnJoined called with extensions from step 2.
+	if rec := submit(code1, cookie1); rec.Code != http.StatusOK || joined.UserID != "usr_join_1" ||
+		!poppy.HasExtension(joined.Extensions, "operations", "3") {
 		t.Fatalf("happy submit failed: code=%d joined=%+v", rec.Code, joined)
 	}
 

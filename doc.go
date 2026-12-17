@@ -19,5 +19,6 @@
 //   - [github.com/smallfish06/poppy-go/webjoin] — 3-step Browser Session Join with __Host- cookies (§6)
 //   - [github.com/smallfish06/poppy-go/conversations] — Company Agent Conversations with long-polling and SSE (§8)
 //   - [github.com/smallfish06/poppy-go/tasks] — Excluded tasks, alternatives, skills index, and feedback (§9)
+//   - [github.com/smallfish06/poppy-go/operations] — Operations v3 approval extension across APIs, MCP, Conversations, and Websites
 //   - [github.com/smallfish06/poppy-go/agent] — Personal Agent discovery client and request/assertion signer (§3–§5)
 package poppy

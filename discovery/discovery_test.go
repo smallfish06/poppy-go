@@ -156,6 +156,17 @@ func TestDocumentValidationFailures(t *testing.T) {
 			},
 		},
 		{
+			name: "operations endpoint without web.browser_session_endpoint",
+			doc: &discovery.Document{
+				ProtocolVersion: "1.0",
+				Organization:    baseOrg,
+				APIs:            baseAPI,
+				Extensions: map[string][]discovery.ExtensionEntry{
+					"operations": {{Version: "3", Endpoint: "https://acme.example/poppy/operations"}},
+				},
+			},
+		},
+		{
 			name: "mediated-sign-in forbidden field name",
 			doc: &discovery.Document{
 				ProtocolVersion: "1.0",
