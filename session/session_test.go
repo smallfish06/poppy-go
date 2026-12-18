@@ -1,6 +1,7 @@
 package session_test
 
 import (
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -597,5 +599,85 @@ func TestSessionMemoryStoreTTLPruning(t *testing.T) {
 	// Session is treated as new again after TTL expiry.
 	if _, created, err := st.LookupOrCreate(t.Context(), key, ""); err != nil || !created {
 		t.Fatalf("LookupOrCreate after TTL expiry = (%v, %v), want (true, nil)", created, err)
+	}
+}
+
+type countingFetcher struct {
+	identity.Fetcher
+	keyFetches int
+}
+
+func (c *countingFetcher) FetchKey(ctx context.Context, clientID, kid string) (crypto.PublicKey, *identity.ClientMetadata, error) {
+	c.keyFetches++
+	return c.Fetcher.FetchKey(ctx, clientID, kid)
+}
+
+// A Session JWT names its own iss, and resolving that iss means fetching a URL
+// the caller chose. Claims that can be refused without a key must be refused
+// before that fetch, so a request that could never be accepted costs no
+// outbound I/O.
+func TestSessionClaimsRejectedBeforeKeyFetch(t *testing.T) {
+	now := time.Unix(1790900000, 0)
+	ag, static := setupStaticAgent(t, nil, now)
+	sess, err := ag.NewSession("https://company.example", "usr_prefetch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://api.company.example/v1/items", nil)
+	if err := sess.SignRequest(req); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name     string
+		verifier *session.Verifier
+		wantMsg  string
+	}{
+		{
+			name:     "audience of another company",
+			verifier: &session.Verifier{Audience: "https://other.example", PublicBaseURL: "https://api.company.example", Now: func() time.Time { return now }},
+			wantMsg:  "aud does not match",
+		},
+		{
+			name:     "request URL the Session JWT is not bound to",
+			verifier: &session.Verifier{Audience: "https://company.example", PublicBaseURL: "https://elsewhere.company.example", Now: func() time.Time { return now }},
+			wantMsg:  "htu does not match",
+		},
+		{
+			name:     "stale iat",
+			verifier: &session.Verifier{Audience: "https://company.example", PublicBaseURL: "https://api.company.example", Now: func() time.Time { return now.Add(time.Hour) }},
+			wantMsg:  "iat is too old",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fetcher := &countingFetcher{Fetcher: static}
+			v := tc.verifier
+			v.Fetcher = fetcher
+			v.Replay = identity.NoopReplayStore
+			_, err := v.VerifyRequest(req)
+			if err == nil || !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Fatalf("want error containing %q, got %v", tc.wantMsg, err)
+			}
+			if fetcher.keyFetches != 0 {
+				t.Fatalf("key fetched %d times for a Session JWT refusable without a key", fetcher.keyFetches)
+			}
+		})
+	}
+
+	// Control: the same request, verified as intended, does reach the fetcher.
+	fetcher := &countingFetcher{Fetcher: static}
+	v := &session.Verifier{
+		Audience:      "https://company.example",
+		PublicBaseURL: "https://api.company.example",
+		Fetcher:       fetcher,
+		Replay:        identity.NoopReplayStore,
+		Now:           func() time.Time { return now },
+	}
+	if _, err := v.VerifyRequest(req); err != nil {
+		t.Fatalf("valid request refused: %v", err)
+	}
+	if fetcher.keyFetches != 1 {
+		t.Fatalf("want 1 key fetch for a valid request, got %d", fetcher.keyFetches)
 	}
 }
