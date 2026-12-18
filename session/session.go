@@ -545,7 +545,8 @@ func (v *Verifier) Verify(ctx context.Context, req poppy.RequestInput) (*Result,
 
 	// Access token hash (ath) binding (§5.2, §5.3 step 3).
 	authScheme, accessToken, hasToken := poppy.ExtractAuthorizationToken(req.AuthorizationHeader)
-	if hasToken {
+	switch {
+	case hasToken:
 		if !thumbprintRE.MatchString(sClaims.Ath) {
 			return nil, poppy.InvalidSession("Session JWT missing valid ath for access token")
 		}
@@ -553,7 +554,11 @@ func (v *Verifier) Verify(ctx context.Context, req poppy.RequestInput) (*Result,
 		if subtle.ConstantTimeCompare([]byte(sClaims.Ath), []byte(expectedAth)) != 1 {
 			return nil, poppy.InvalidSession("Session JWT ath does not match access token")
 		}
-	} else if sClaims.Ath != "" {
+	case poppy.IsMalformedTokenAuthorization(req.AuthorizationHeader):
+		// Not "no access token": the application may parse this header differently
+		// and use a token that no ath was checked against.
+		return nil, poppy.InvalidSession("malformed Bearer or DPoP Authorization header")
+	case sClaims.Ath != "":
 		return nil, poppy.InvalidSession("Session JWT must not include ath without an access token")
 	}
 

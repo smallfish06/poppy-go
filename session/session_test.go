@@ -681,3 +681,50 @@ func TestSessionClaimsRejectedBeforeKeyFetch(t *testing.T) {
 		t.Fatalf("want 1 key fetch for a valid request, got %d", fetcher.keyFetches)
 	}
 }
+
+// A Bearer or DPoP Authorization header the verifier cannot read is refused, not
+// treated as "no access token": the application may read it differently and use
+// a token that the Session JWT's ath was never checked against.
+func TestSessionRejectsMalformedTokenAuthorization(t *testing.T) {
+	now := time.Unix(1790900000, 0)
+	ag, fetcher := setupStaticAgent(t, nil, now)
+	const aud = "https://co.example"
+	v := &session.Verifier{Audience: aud, Fetcher: fetcher, Now: func() time.Time { return now }}
+	sess, err := ag.NewSession(aud, "usr_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for h, wantOK := range map[string]bool{
+		"":                 true,
+		"Basic dXNlcjpw":   true,
+		"Bearer\ttok":      false,
+		"Bearer tok extra": false,
+		"DPoP":             false,
+	} {
+		tok, err := sess.SignSessionJWT(http.MethodGet, aud+"/x", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = v.Verify(context.Background(), poppy.RequestInput{
+			Method: http.MethodGet, URL: aud + "/x",
+			SessionHeader: tok, VersionHeader: poppy.ProtocolVersion,
+			AuthorizationHeader: h,
+		})
+		if (err == nil) != wantOK {
+			t.Errorf("Authorization %q: err = %v, want accepted = %v", h, err, wantOK)
+		}
+	}
+
+	// The same request path with an encoded "?" is a different htu.
+	tok, err := sess.SignSessionJWT(http.MethodGet, aud+"/items/1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/items/1%3Fadmin=1", nil)
+	r.Header.Set(poppy.HeaderSession, tok)
+	r.Header.Set(poppy.HeaderVersion, poppy.ProtocolVersion)
+	v.PublicBaseURL = aud
+	if _, err := v.VerifyRequest(r); err == nil {
+		t.Error("Session JWT for /items/1 must not verify a request for /items/1%3Fadmin=1")
+	}
+}

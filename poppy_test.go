@@ -138,3 +138,48 @@ func TestErrorAndChallengeWrite(t *testing.T) {
 		t.Fatalf("WWW-Authenticate = %q, want %q", got, want)
 	}
 }
+
+// A request path with an encoded "?" or "#" must stay a path: RequestInputFromHTTP
+// used to write the decoded path into the URL, so /items/1%3Fx was verified as a
+// request for /items/1.
+func TestRequestInputKeepsEncodedPathDelimiters(t *testing.T) {
+	for _, tc := range []struct{ target, wantHTU string }{
+		{"/items/1", "https://co.example/items/1"},
+		{"/items/1%3Fadmin=1", "https://co.example/items/1%3Fadmin=1"},
+		{"/items/1%23frag", "https://co.example/items/1%23frag"},
+		{"/items/1%2Fx", "https://co.example/items/1%2Fx"},
+		{"/items/a%20b?q=1", "https://co.example/items/a%20b"},
+	} {
+		for _, base := range []string{"https://co.example", ""} {
+			r := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			r.Host = "co.example"
+			r.Header.Set("X-Forwarded-Proto", "https")
+			in := poppy.RequestInputFromHTTP(r, base)
+			got, err := poppy.NormalizeHTU(in.URL)
+			if err != nil || got != tc.wantHTU {
+				t.Errorf("target %q base %q: htu = (%q, %v), want %q", tc.target, base, got, err, tc.wantHTU)
+			}
+		}
+	}
+}
+
+func TestIsMalformedTokenAuthorization(t *testing.T) {
+	for h, want := range map[string]bool{
+		"":                 false,
+		"Bearer tok":       false,
+		"bearer   tok":     false,
+		"DPoP tok":         false,
+		"Basic dXNlcjpw":   false,
+		"Negotiate a b":    false,
+		"Bearer":           true,
+		"Bearer ":          true,
+		"Bearer\ttok":      true,
+		"BEARER\ttok":      true,
+		"Bearer tok extra": true,
+		"dpop tok\textra":  true,
+	} {
+		if got := poppy.IsMalformedTokenAuthorization(h); got != want {
+			t.Errorf("IsMalformedTokenAuthorization(%q) = %v, want %v", h, got, want)
+		}
+	}
+}

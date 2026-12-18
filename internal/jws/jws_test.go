@@ -311,3 +311,20 @@ func TestECJWKRequiresCanonicalCoordinates(t *testing.T) {
 		})
 	}
 }
+
+// RFC 7515 §4.1.11: a JWS whose crit names an extension the recipient does not
+// understand is invalid, and this package understands none.
+func TestRejectCritHeader(t *testing.T) {
+	p := base64.RawURLEncoding.EncodeToString([]byte(`{}`))
+	s := base64.RawURLEncoding.EncodeToString([]byte(`sig`))
+	for _, hdr := range []string{
+		`{"alg":"ES256","crit":["x-ext"],"x-ext":true}`,
+		`{"alg":"ES256","crit":[]}`,
+		`{"alg":"ES256","CRIT":["b64"]}`,
+	} {
+		h := base64.RawURLEncoding.EncodeToString([]byte(hdr))
+		if _, err := ParseCompact(h + "." + p + "." + s); err == nil {
+			t.Errorf("header %s must be rejected", hdr)
+		}
+	}
+}
