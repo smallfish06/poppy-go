@@ -636,7 +636,9 @@ func (s *RevisionSigner) Verify(owner Owner, channel Channel, operationID, canon
 		return time.Time{}, false
 	}
 	expUnix, err := strconv.ParseInt(rawExp, 10, 64)
-	if err != nil || expUnix <= 0 {
+	// Only the spelling Sign writes: "0123-tag" would otherwise verify as "123-tag",
+	// giving one revision many names.
+	if err != nil || expUnix <= 0 || strconv.FormatInt(expUnix, 10) != rawExp {
 		return time.Time{}, false
 	}
 	exp := time.Unix(expUnix, 0).UTC()

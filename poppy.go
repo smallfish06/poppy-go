@@ -569,12 +569,14 @@ func RequestInputFromHTTP(r *http.Request, publicBaseURL string) RequestInput {
 }
 
 func buildPublicURL(r *http.Request, publicBaseURL string) string {
+	// EscapedPath, not Path: Path is decoded, so a request for /a%3Fb has Path
+	// "/a?b", and writing that into a URL would turn "?b" into a query (and
+	// "%23" into a fragment) that NormalizeHTU then drops, making the request
+	// look like one for /a.
 	path := "/"
 	if r.URL != nil {
-		if r.URL.RawPath != "" {
-			path = r.URL.RawPath
-		} else if r.URL.Path != "" {
-			path = r.URL.Path
+		if p := r.URL.EscapedPath(); p != "" {
+			path = p
 		}
 	}
 	if publicBaseURL != "" {
@@ -669,6 +671,27 @@ func ExtractAuthorizationToken(authHeader string) (scheme, token string, ok bool
 	default:
 		return "", "", false
 	}
+}
+
+// IsMalformedTokenAuthorization reports whether authHeader names the Bearer or
+// DPoP scheme but carries no token that ExtractAuthorizationToken can extract:
+// the scheme alone, a tab instead of the space after it, or more than one token
+// ("Bearer a b"). A verifier that treated such a header as "no access token"
+// would skip the token's binding (the Session JWT's ath) while the application
+// behind it, parsing the header its own way, might still use the token.
+func IsMalformedTokenAuthorization(authHeader string) bool {
+	trimmed := strings.TrimSpace(authHeader)
+	scheme := trimmed
+	if i := strings.IndexAny(trimmed, " \t"); i >= 0 {
+		scheme = trimmed[:i]
+	}
+	switch strings.ToLower(scheme) {
+	case "bearer", "dpop":
+	default:
+		return false
+	}
+	_, _, ok := ExtractAuthorizationToken(authHeader)
+	return !ok
 }
 
 var urlSecretParamNames = map[string]struct{}{

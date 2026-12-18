@@ -72,6 +72,10 @@ type Header struct {
 	JKU json.RawMessage `json:"jku,omitempty"`
 	X5U json.RawMessage `json:"x5u,omitempty"`
 	X5C json.RawMessage `json:"x5c,omitempty"`
+
+	// Crit lists header extensions the recipient must understand (RFC 7515 §4.1.11).
+	// This package understands none, so a JWS with crit is refused.
+	Crit json.RawMessage `json:"crit,omitempty"`
 }
 
 // Token holds a parsed 3-segment JWS compact serialization before verification.
@@ -288,6 +292,9 @@ func ParseCompact(raw string) (*Token, error) {
 	}
 	if len(hdr.JKU) > 0 || len(hdr.X5U) > 0 || len(hdr.X5C) > 0 {
 		return nil, errors.New("JWT header contains disallowed key reference (jku/x5u/x5c)")
+	}
+	if len(hdr.Crit) > 0 {
+		return nil, errors.New("JWT header contains crit, and no critical extension is supported")
 	}
 	return &Token{
 		Raw:          raw,

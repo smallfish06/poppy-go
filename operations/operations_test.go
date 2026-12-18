@@ -703,3 +703,26 @@ func TestMCPAndConversationsHelpers(t *testing.T) {
 		t.Fatalf("ExtractFromConversationMessage(declined) = %+v ok=%v err=%v", gotDec, ok, err)
 	}
 }
+
+// A revision has one spelling: the expiry Sign wrote. Leading zeros used to
+// verify too, giving one revision many names.
+func TestRevisionSignerRejectsNonCanonicalExpiry(t *testing.T) {
+	signer, err := operations.NewRevisionSigner(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	owner := operations.Owner{ClientID: "https://agent.example/agent.json", UserID: "usr_1"}
+	rev, err := signer.Sign(owner, operations.ChannelAPI, "op_1", `{}`, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := signer.Verify(owner, operations.ChannelAPI, "op_1", `{}`, rev, now); !ok {
+		t.Fatal("issued revision must verify")
+	}
+	for _, bad := range []string{"0" + rev, "000" + rev} {
+		if _, ok := signer.Verify(owner, operations.ChannelAPI, "op_1", `{}`, bad, now); ok {
+			t.Errorf("revision %q must not verify", bad)
+		}
+	}
+}
