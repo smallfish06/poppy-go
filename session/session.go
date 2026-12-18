@@ -492,37 +492,12 @@ func (v *Verifier) Verify(ctx context.Context, req poppy.RequestInput) (*Result,
 		return nil, poppy.InvalidSession("delegation iat is in the future")
 	}
 
-	// Resolve root key from Personal Agent's verified CIMD + jwks_uri and verify delegation signature.
-	fetcher := v.Fetcher
-	if fetcher == nil {
-		fetcher = identity.DefaultFetcher()
-	}
-	rootPub, clientMeta, err := fetcher.FetchKey(ctx, sClaims.Iss, dlgTok.Header.Kid)
-	if err != nil {
-		return nil, poppy.InvalidSession("failed to resolve Personal Agent root key", err)
-	}
-	if err := jws.VerifySignature(dlgTok, rootPub, jws.AlgES256, jws.AlgPS384); err != nil {
-		return nil, poppy.InvalidSession("delegation signature verification failed", err)
-	}
-
-	// Step 3: Validate delegated key in cnf.jwk, check kid thumbprint match, verify Session JWT signature.
-	delegatedJWK := dClaims.Cnf.JWK
-	delegatedPub, err := delegatedJWK.PublicKey()
-	if err != nil {
-		return nil, poppy.InvalidSession("invalid delegated cnf.jwk", err)
-	}
-	if delegatedJWK.Kty != "EC" || delegatedJWK.Crv != "P-256" {
-		return nil, poppy.InvalidSession("delegated cnf.jwk must be EC P-256")
-	}
-	tp, err := jws.Thumbprint(delegatedJWK)
-	if err != nil || tp != sessTok.Header.Kid {
-		return nil, poppy.InvalidSession("Session JWT kid does not match cnf.jwk thumbprint")
-	}
-	if err := jws.VerifySignature(sessTok, delegatedPub, jws.AlgES256); err != nil {
-		return nil, poppy.InvalidSession("Session JWT signature verification failed", err)
-	}
-
-	// Step 4: Verify Session JWT claims (aud, sid, sub, agent_id, htm, htu, iat, jti, ath).
+	// Step 3: Check every Session JWT claim that needs no key (aud, sid, sub,
+	// agent_id, htm, htu, iat, jti, ath) before any network I/O. The claims are
+	// still unauthenticated here, and the signatures verified below are what
+	// make them trustworthy; checking them first only means a Session JWT that
+	// could never be accepted (wrong audience, stale, bound to another request)
+	// is refused without fetching the CIMD and JWKS its iss names.
 	aud, err := jws.ParseSingleAudience(sClaims.Aud)
 	if err != nil || aud != v.Audience {
 		return nil, poppy.InvalidSession("Session JWT aud does not match company identifier", err)
@@ -568,7 +543,7 @@ func (v *Verifier) Verify(ctx context.Context, req poppy.RequestInput) (*Result,
 		return nil, poppy.InvalidSession("Session JWT jti must be at least 22 characters")
 	}
 
-	// Step 5: Access token hash (ath) binding (§5.2, §5.3 step 3).
+	// Access token hash (ath) binding (§5.2, §5.3 step 3).
 	authScheme, accessToken, hasToken := poppy.ExtractAuthorizationToken(req.AuthorizationHeader)
 	if hasToken {
 		if !thumbprintRE.MatchString(sClaims.Ath) {
@@ -580,6 +555,36 @@ func (v *Verifier) Verify(ctx context.Context, req poppy.RequestInput) (*Result,
 		}
 	} else if sClaims.Ath != "" {
 		return nil, poppy.InvalidSession("Session JWT must not include ath without an access token")
+	}
+
+	// Step 4: Resolve root key from Personal Agent's verified CIMD + jwks_uri and verify delegation signature.
+	fetcher := v.Fetcher
+	if fetcher == nil {
+		fetcher = identity.DefaultFetcher()
+	}
+	rootPub, clientMeta, err := fetcher.FetchKey(ctx, sClaims.Iss, dlgTok.Header.Kid)
+	if err != nil {
+		return nil, poppy.InvalidSession("failed to resolve Personal Agent root key", err)
+	}
+	if err := jws.VerifySignature(dlgTok, rootPub, jws.AlgES256, jws.AlgPS384); err != nil {
+		return nil, poppy.InvalidSession("delegation signature verification failed", err)
+	}
+
+	// Step 5: Validate delegated key in cnf.jwk, check kid thumbprint match, verify Session JWT signature.
+	delegatedJWK := dClaims.Cnf.JWK
+	delegatedPub, err := delegatedJWK.PublicKey()
+	if err != nil {
+		return nil, poppy.InvalidSession("invalid delegated cnf.jwk", err)
+	}
+	if delegatedJWK.Kty != "EC" || delegatedJWK.Crv != "P-256" {
+		return nil, poppy.InvalidSession("delegated cnf.jwk must be EC P-256")
+	}
+	tp, err := jws.Thumbprint(delegatedJWK)
+	if err != nil || tp != sessTok.Header.Kid {
+		return nil, poppy.InvalidSession("Session JWT kid does not match cnf.jwk thumbprint")
+	}
+	if err := jws.VerifySignature(sessTok, delegatedPub, jws.AlgES256); err != nil {
+		return nil, poppy.InvalidSession("Session JWT signature verification failed", err)
 	}
 
 	// Step 6: Replay check on Session JWT jti (enabled by default; set Replay to identity.NoopReplayStore to disable).
